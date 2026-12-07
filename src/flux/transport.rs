@@ -436,15 +436,13 @@ async fn connect_client_stream_channel(
                     &channel.pinned_cert_sha256,
                 )?,
             );
-            let alpn = if !channel.alpn.is_empty() {
+            let alpn = vless_tp.resolve_alpn_protocols(
                 channel
                     .alpn
                     .iter()
                     .map(|item| item.as_bytes().to_vec())
-                    .collect()
-            } else {
-                vless_tp.alpn_protocols()
-            };
+                    .collect(),
+            )?;
             if !alpn.is_empty() {
                 tls_cfg.alpn_protocols = alpn;
             }
@@ -511,9 +509,8 @@ impl PreparedStreamListener {
                         .tls_material
                         .clone()
                         .context("missing Flux server TLS material")?;
-                    if material.alpn_protocols.is_empty() {
-                        material.alpn_protocols = vless_transport.alpn_protocols();
-                    }
+                    material.alpn_protocols =
+                        vless_transport.resolve_alpn_protocols(material.alpn_protocols)?;
                     tls_acceptor = Some(tls::build_server_tls_acceptor(&material)?);
                 }
             }

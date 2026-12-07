@@ -169,16 +169,15 @@ pub async fn run_vless_server_with_core(config: VlessServerConfig, core: ProxyCo
     } else {
         None
     };
-    let transport_alpn = config.transport.alpn_protocols();
     let reality = config
         .reality
         .clone()
-        .map(|mut config| {
-            if config.alpn_protocols.is_empty() {
-                config.alpn_protocols = transport_alpn.clone();
-            }
+        .map(|mut reality_config| {
+            reality_config.alpn_protocols = config
+                .transport
+                .resolve_alpn_protocols(reality_config.alpn_protocols)?;
             Ok::<_, anyhow::Error>(RealityServerState {
-                config,
+                config: reality_config,
                 cert_state: Arc::new(reality::RealityCertificateState::build()?),
             })
         })
