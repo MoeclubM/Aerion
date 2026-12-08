@@ -1,5 +1,5 @@
 use crate::{vless_h2, vless_http, vless_websocket, vless_xhttp};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -150,11 +150,28 @@ impl VlessTransportConfig {
     pub fn alpn_protocols(&self) -> Vec<Vec<u8>> {
         match self.kind {
             VlessTransportKind::Http2 | VlessTransportKind::Grpc => vec![b"h2".to_vec()],
-            VlessTransportKind::Xhttp => vec![b"http/1.1".to_vec()],
-            VlessTransportKind::Tcp
-            | VlessTransportKind::WebSocket
-            | VlessTransportKind::HttpUpgrade => Vec::new(),
+            // These transports write an HTTP/1.1 request, not HTTP/2 frames.
+            VlessTransportKind::WebSocket
+            | VlessTransportKind::HttpUpgrade
+            | VlessTransportKind::Xhttp => vec![b"http/1.1".to_vec()],
+            VlessTransportKind::Tcp => Vec::new(),
         }
+    }
+
+    /// Apply explicit ALPN only when it is compatible with the wire protocol.
+    pub(crate) fn resolve_alpn_protocols(&self, configured: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
+        let required = self.alpn_protocols();
+        if configured.is_empty() {
+            return Ok(required);
+        }
+        ensure!(
+            required.is_empty() || configured == required,
+            "ALPN {:?} is incompatible with {:?}; expected {:?}",
+            configured,
+            self.kind,
+            required
+        );
+        Ok(configured)
     }
 }
 
