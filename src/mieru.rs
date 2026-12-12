@@ -207,11 +207,18 @@ pub struct MieruSession {
     >,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckTiming {
+    Delayed,
+    Immediate,
+    WindowReopened,
+}
+
 #[derive(Debug)]
 enum SessionCommand {
     Data(Vec<u8>, OwnedSemaphorePermit),
     SendSegment(MieruSegment),
-    SendAck { protocol: u8, immediate: bool },
+    SendAck { protocol: u8, timing: AckTiming },
     PeerAck { un_ack_seq: u32, window_size: u16 },
     Close,
 }
@@ -700,7 +707,7 @@ impl MieruSession {
                 // sender that is correctly waiting for receive credit.
                 let _ = self.outbound.send(SessionCommand::SendAck {
                     protocol: *protocol,
-                    immediate: false,
+                    timing: AckTiming::WindowReopened,
                 });
             }
         }
@@ -961,16 +968,23 @@ async fn handle_mieru_socks_client(
     } else {
         CoreSession::disabled()
     };
-    let greeting = read_socks_greeting(&mut local).await?;
-    if !greeting[2..].contains(&SOCKS_NO_AUTH) {
-        local
-            .write_all(&[SOCKS_VERSION, SOCKS_NO_ACCEPTABLE])
-            .await?;
-        bail!("SOCKS client did not offer no-auth method");
-    }
-    local.write_all(&[SOCKS_VERSION, SOCKS_NO_AUTH]).await?;
+    let negotiate = async {
+        let greeting = read_socks_greeting(&mut local).await?;
+        if !greeting[2..].contains(&SOCKS_NO_AUTH) {
+            local
+                .write_all(&[SOCKS_VERSION, SOCKS_NO_ACCEPTABLE])
+                .await?;
+            bail!("SOCKS client did not offer no-auth method");
+        }
+        local.write_all(&[SOCKS_VERSION, SOCKS_NO_AUTH]).await?;
 
-    let request = read_socks_request_raw(&mut local).await?;
+        read_socks_request_raw(&mut local).await
+    };
+    let request = tokio::select! {
+        _ = accounting.cancelled() => bail!("core session cancelled"),
+        result = tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT,negotiate) =>
+            result.context("Mieru local SOCKS negotiation timed out")??,
+    };
     let command = request[1];
     let open = async {
         let mut attempt = 0u8;
@@ -991,8 +1005,9 @@ async fn handle_mieru_socks_client(
     };
     // A silent peer must not keep a SOCKS handshake open indefinitely.
     let opened = tokio::select! {
-        _=accounting.cancelled()=>bail!("core session cancelled"),
-        result=tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT,open)=>result.context("Mieru SOCKS handshake timed out").and_then(|r| r),
+        _ = accounting.cancelled() => bail!("core session cancelled"),
+        result = tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT, open) =>
+            result.context("Mieru SOCKS handshake timed out").and_then(|r| r),
     };
     let (mut session, response) = match opened {
         Ok(pair) => pair,
@@ -1091,7 +1106,7 @@ async fn handle_mieru_client_udp(
     };
 
     tokio::select! {
-        _=accounting.cancelled()=>bail!("core session cancelled"),
+        _ = accounting.cancelled() => bail!("core session cancelled"),
         result = udp_to_tunnel => result,
         result = tunnel_to_udp => result,
         result = control_closed => result,
@@ -1351,15 +1366,6 @@ async fn run_mieru_client_read_loop(
                     first_read = false;
                     match segment.metadata.protocol() {
                         OPEN_SESSION_RESPONSE | DATA_SERVER_TO_CLIENT => {
-                            if let Some(un_ack_seq) = segment.metadata.un_ack_seq() {
-                                ack_session_segments(
-                                    &sessions,
-                                    segment.metadata.session_id(),
-                                    un_ack_seq,
-                                    segment.metadata.window_size(),
-                                )
-                                .await;
-                            }
                             route_session_segment(&sessions, segment, None).await?;
                         }
                         CLOSE_SESSION_REQUEST => {
@@ -1371,15 +1377,8 @@ async fn run_mieru_client_read_loop(
                             close_mieru_session_entry(&sessions, segment.metadata.session_id())
                                 .await;
                         }
-                        ACK_SERVER_TO_CLIENT => {
-                            ack_session_segments(
-                                &sessions,
-                                segment.metadata.session_id(),
-                                segment.metadata.un_ack_seq().unwrap_or(0),
-                                segment.metadata.window_size(),
-                            )
-                            .await;
-                        }
+                        // TCP already handles delivery, nothing to retire here.
+                        ACK_SERVER_TO_CLIENT => {}
                         CLOSE_CONN_REQUEST | CLOSE_CONN_RESPONSE => {}
                         other => bail!("unexpected Mieru client segment protocol {other}"),
                     }
@@ -1521,15 +1520,6 @@ async fn run_mieru_packet_client_read_loop(
                     };
                     match segment.metadata.protocol() {
                         OPEN_SESSION_RESPONSE | DATA_SERVER_TO_CLIENT => {
-                            if let Some(un_ack_seq) = segment.metadata.un_ack_seq() {
-                                ack_session_segments(
-                                    &sessions,
-                                    segment.metadata.session_id(),
-                                    un_ack_seq,
-                                    segment.metadata.window_size(),
-                                )
-                                .await;
-                            }
                             route_session_segment(&sessions, segment, Some(ACK_CLIENT_TO_SERVER))
                                 .await?;
                         }
@@ -1745,9 +1735,16 @@ async fn handle_server_segment(
             };
             let session = MieruSession::new(inbound_rx, outbound_tx.clone())
                 .with_receive_flow(&entry, ACK_SERVER_TO_CLIENT);
-            sessions.lock().await.insert(session_id, entry);
-            if let Some(had_session) = had_session.as_ref() {
-                had_session.store(true, Ordering::Relaxed);
+            {
+                let mut guard = sessions.lock().await;
+                ensure!(
+                    !abort.as_ref().is_some_and(|token| token.is_triggered()),
+                    "Mieru underlay closed while registering stream"
+                );
+                guard.insert(session_id, entry);
+                if let Some(had_session) = had_session.as_ref() {
+                    had_session.store(true, Ordering::Relaxed);
+                }
             }
             tokio::spawn(run_mieru_session_output(
                 session_id,
@@ -1786,15 +1783,6 @@ async fn handle_server_segment(
             });
         }
         DATA_CLIENT_TO_SERVER => {
-            if let Some(un_ack_seq) = segment.metadata.un_ack_seq() {
-                ack_session_segments(
-                    &sessions,
-                    segment.metadata.session_id(),
-                    un_ack_seq,
-                    segment.metadata.window_size(),
-                )
-                .await;
-            }
             route_session_segment(&sessions, segment, reliable.then_some(ACK_SERVER_TO_CLIENT))
                 .await?;
         }
@@ -1806,6 +1794,7 @@ async fn handle_server_segment(
         CLOSE_SESSION_RESPONSE => {
             close_mieru_session_entry(&sessions, segment.metadata.session_id()).await;
         }
+        ACK_CLIENT_TO_SERVER if !reliable => {}
         ACK_CLIENT_TO_SERVER => {
             ack_session_segments(
                 &sessions,
@@ -1986,13 +1975,18 @@ async fn run_mieru_session_output(
                 }).unwrap_or(heartbeat_at)
             };
             if closing && pending.is_empty() && unacked.is_empty() && pending_ack.is_none() {
-                let _ = writer.lock().await.write_segment(MieruSegment {
+                let close = MieruSegment {
                     metadata: MieruMetadata::Session(MieruSessionMetadata {
                         protocol: CLOSE_SESSION_REQUEST, session_id, seq: next_seq,
                         status_code: STATUS_OK, payload_len: 0, suffix_len: 0,
                     }),
                     payload: Vec::new(),
-                }).await;
+                };
+                if reliable {
+                    close_packet_session(&writer, &sessions, &receive_flow, &mut outbound, &close, flow.rto).await?;
+                } else {
+                    writer.lock().await.write_segment(close).await?;
+                }
                 if close_underlay_on_close { let _ = writer.lock().await.shutdown().await; }
                 return Ok::<(), anyhow::Error>(());
             }
@@ -2012,13 +2006,13 @@ async fn run_mieru_session_output(
                         }
                         SessionCommand::SendAck {
                             protocol,
-                            immediate,
+                            timing,
                         } => {
                             let ack = MieruDataAckMetadata {
                                 protocol, session_id, seq: next_seq.wrapping_sub(1),
                                 un_ack_seq: 0, window_size: 0, fragment: 0, prefix_len: 0, payload_len: 0, suffix_len: 0,
                             };
-                            if immediate {
+                            if timing != AckTiming::Delayed {
                                 // Preserve duplicate ACKs for fast hole recovery.
                                 pending_ack = None;
                                 writer.lock().await.write_segment(MieruSegment {
@@ -2026,7 +2020,9 @@ async fn run_mieru_session_output(
                                 }).await?;
                                 ack_packets += 1;
                                 last_tx = Instant::now();
-                                heartbeat_at = last_tx + heartbeat_interval()?;
+                                // Repeat a newly opened window once at the RTO
+                                // if no other frame advertises credit first.
+                                heartbeat_at = last_tx + if timing == AckTiming::WindowReopened { flow.rto } else { heartbeat_interval()? };
                             } else {
                                 if pending_ack.is_none() { ack_at = Instant::now() + Duration::from_millis(1); }
                                 pending_ack = Some(ack);
@@ -2089,12 +2085,12 @@ async fn run_mieru_session_output(
                             window_size: receive_flow.refresh().1 as u16, fragment: 0, prefix_len: 0, payload_len: 0, suffix_len: 0,
                         })
                     };
-                    let complete=*offset+n==payload.len();
+                    let complete = *offset + n == payload.len();
                     // A whole TCP PDU or a single-packet data write can be
                     // moved directly from the bounded queue to the writer.
-                    let bytes=if complete && *offset==0 {
+                    let bytes = if complete && *offset == 0 {
                         std::mem::take(payload)
-                    }else{payload[*offset..*offset+n].to_vec()};
+                    } else { payload[*offset..*offset + n].to_vec() };
                     let segment = MieruSegment { metadata, payload:bytes };
                     if reliable {
                         let rtt = flow.rtt();
@@ -2111,7 +2107,7 @@ async fn run_mieru_session_output(
                     last_tx = Instant::now();
                     heartbeat_at = last_tx + heartbeat_interval()?;
                     // Let receive and relay tasks consume each bounded burst.
-                    if reliable && data_packets % 8 == 0 {tokio::task::yield_now().await;}
+                    if reliable && data_packets % 8 == 0 { tokio::task::yield_now().await; }
                 }
                 _ = tokio::time::sleep_until(heartbeat_at), if opened => {
                     writer
@@ -2156,7 +2152,16 @@ async fn run_mieru_session_output(
             "Mieru UDP transport stats"
         );
     }
-    close_mieru_session_entry(&sessions, session_id).await;
+    {
+        // A late output task must not remove a newer use of the same id.
+        let mut sessions = sessions.lock().await;
+        if sessions
+            .get(&session_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.flow, &receive_flow))
+        {
+            sessions.remove(&session_id);
+        }
+    }
     if let Err(error) = result {
         tracing::debug!("Mieru session {session_id} output stopped: {error:?}");
         if !reliable {
@@ -2236,6 +2241,51 @@ async fn run_mieru_underlay_cleaner(
     }
 }
 
+// A lost UDP close would otherwise keep an idle target alive. A response
+// removes the table entry and drops its command sender. Do not hold the
+// shared writer across the bounded, exponentially backed off waits.
+async fn close_packet_session(
+    writer: &Arc<Mutex<MieruAnyWriter>>,
+    sessions: &MieruSessionMap,
+    flow: &Arc<ReceiveFlow>,
+    outbound: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    close: &MieruSegment,
+    rto: Duration,
+) -> Result<()> {
+    let id = close.metadata.session_id();
+    writer.lock().await.write_packet_ref(close).await?;
+    for delay in [rto, rto * 2] {
+        if !owns_session(sessions, id, flow).await {
+            break;
+        }
+        let deadline = Instant::now() + delay.min(Duration::from_secs(2));
+        loop {
+            match tokio::time::timeout_at(deadline, outbound.recv()).await {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        if !owns_session(sessions, id, flow).await {
+            break;
+        }
+        writer.lock().await.write_packet_ref(close).await?;
+    }
+    Ok(())
+}
+
+async fn owns_session(
+    sessions: &MieruSessionMap,
+    session_id: u32,
+    flow: &Arc<ReceiveFlow>,
+) -> bool {
+    sessions
+        .lock()
+        .await
+        .get(&session_id)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.flow, flow))
+}
+
 async fn close_mieru_session_entry(sessions: &MieruSessionMap, session_id: u32) {
     sessions.lock().await.remove(&session_id);
 }
@@ -2267,6 +2317,14 @@ async fn route_session_segment(
     let entry = sessions.lock().await.get(&session_id).cloned();
     if let Some(entry) = entry {
         let (un_ack_seq, immediate) = if entry.ordered {
+            // A data PDU also carries the peer's cumulative ACK. Route both
+            // using the same table lookup. TCP has no retransmit window.
+            if let Some(un_ack_seq) = segment.metadata.un_ack_seq() {
+                let _ = entry.outbound.send(SessionCommand::PeerAck {
+                    un_ack_seq,
+                    window_size: segment.metadata.window_size(),
+                });
+            }
             let mut recv = entry.recv.lock().await;
             let mut immediate = seq != recv.next_seq;
             if seq == recv.next_seq {
@@ -2278,6 +2336,9 @@ async fn route_session_segment(
                         let Some(payload) = recv.pending.remove(&next_seq) else {
                             break;
                         };
+                        // The missing head arrived. Advertise the entire
+                        // newly contiguous prefix without a delayed ACK.
+                        immediate = true;
                         deliver_session_payload(&entry.inbound, payload);
                         recv.next_seq = recv.next_seq.wrapping_add(1);
                     }
@@ -2309,7 +2370,11 @@ async fn route_session_segment(
         if let Some(protocol) = ack_protocol {
             let _ = entry.outbound.send(SessionCommand::SendAck {
                 protocol,
-                immediate,
+                timing: if immediate {
+                    AckTiming::Immediate
+                } else {
+                    AckTiming::Delayed
+                },
             });
         }
     }
@@ -2369,7 +2434,12 @@ async fn handle_mieru_server_socks_session(
     };
     match request {
         SocksRequest::Connect(target) => {
-            let mut remote = match socket_protect::connect_proxy_target(&target).await {
+            let connected = tokio::select! {
+                _ = core_session.cancelled() => bail!("core session cancelled"),
+                result = tokio::time::timeout(crate::io_util::HANDSHAKE_TIMEOUT,socket_protect::connect_proxy_target(&target)) =>
+                    result.unwrap_or_else(|_|Err(io::Error::new(io::ErrorKind::TimedOut,"Mieru target connection timed out").into())),
+            };
+            let mut remote = match connected {
                 Ok(remote) => remote,
                 Err(error) => {
                     let _ = write_socks_reply_with_bind(
@@ -2440,7 +2510,7 @@ async fn handle_mieru_server_udp(
         }
     };
     tokio::select! {
-        _=core_session.cancelled()=>bail!("core session cancelled"),
+        _ = core_session.cancelled() => bail!("core session cancelled"),
         result = udp_to_remote => result,
         result = remote_to_udp => result,
     }

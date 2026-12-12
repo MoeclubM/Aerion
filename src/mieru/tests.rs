@@ -308,7 +308,7 @@ async fn packet_output_flushes_the_latest_delayed_ack_before_closing() -> Result
         receive_flow.un_ack_seq.store(un_ack_seq, Ordering::Relaxed);
         commands.send(SessionCommand::SendAck {
             protocol: ACK_SERVER_TO_CLIENT,
-            immediate: false,
+            timing: AckTiming::Delayed,
         })?;
     }
     commands.send(SessionCommand::Close)?;
@@ -496,7 +496,7 @@ async fn packet_receive_window_drops_future_packets_and_recovers_without_closing
         commands.recv().await,
         Some(SessionCommand::SendAck {
             protocol: ACK_SERVER_TO_CLIENT,
-            ..
+            timing: AckTiming::WindowReopened,
         })
     ));
     assert!(entry.flow.window.load(Ordering::Relaxed) > 0);
@@ -562,7 +562,7 @@ async fn session_write_applies_backpressure_without_blocking_control() -> Result
     );
     outbound.send(SessionCommand::SendAck {
         protocol: ACK_CLIENT_TO_SERVER,
-        immediate: false,
+        timing: AckTiming::Delayed,
     })?;
     drop(commands.recv().await);
     tokio::time::timeout(Duration::from_secs(1), session.write_all(b"released")).await??;
@@ -618,4 +618,72 @@ async fn idle_tcp_underlay_closes_after_last_session() -> Result<()> {
     }
     server_task.abort();
     bail!("Mieru TCP underlay stayed alive after last session");
+}
+
+// Real encrypted datagrams: omit the first close response, acknowledge the
+// retry by removing its table entry as the packet read loop does.
+#[tokio::test]
+async fn lost_window_update_and_close_are_repeated_without_waiting_for_heartbeat() -> Result<()> {
+    let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+    let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let key = [7; KEY_LEN];
+    let writer = Arc::new(Mutex::new(MieruAnyWriter::Packet(MieruPacketWriter::new(
+        sender,
+        Some(receiver.local_addr()?),
+        vec![],
+        MieruCipher::new(key, false, "credit".into(), None),
+        1400,
+        None,
+    ))));
+    let (commands, output) = mpsc::unbounded_channel();
+    let (inbound, _rx) = mpsc::unbounded_channel();
+    let flow = ReceiveFlow::new(1400);
+    let entry = MieruSessionEntry {
+        inbound,
+        outbound: commands.clone(),
+        ordered: true,
+        recv: Arc::new(Mutex::new(MieruReceiveState::default())),
+        flow: flow.clone(),
+        writer: writer.clone(),
+    };
+    let sessions = Arc::new(Mutex::new(HashMap::from([(7, entry)])));
+    let task = tokio::spawn(run_mieru_session_output(
+        7,
+        false,
+        false,
+        writer,
+        output,
+        true,
+        1400,
+        flow,
+        sessions.clone(),
+        None,
+    ));
+    let mut cipher = MieruCipher::new(key, false, "credit".into(), None);
+    let mut buffer = [0; 1500];
+    commands.send(SessionCommand::SendAck {
+        protocol: ACK_SERVER_TO_CLIENT,
+        timing: AckTiming::WindowReopened,
+    })?;
+    for expected in [ACK_SERVER_TO_CLIENT, CLOSE_SESSION_REQUEST] {
+        for _ in 0..2 {
+            let (read, _) =
+                tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buffer))
+                    .await??;
+            let packet = decode_mieru_packet_segment(&mut cipher, &buffer[..read])?;
+            assert_eq!(packet.metadata.protocol(), expected);
+            assert_eq!(packet.metadata.session_id(), 7);
+            if expected == ACK_SERVER_TO_CLIENT {
+                assert!(packet.metadata.window_size() > 0);
+            }
+        }
+        if expected == ACK_SERVER_TO_CLIENT {
+            commands.send(SessionCommand::Close)?;
+        }
+    }
+    close_mieru_session_entry(&sessions, 7).await;
+    drop(commands);
+    tokio::time::timeout(Duration::from_secs(1), task).await??;
+    assert!(receiver.try_recv_from(&mut buffer).is_err());
+    Ok(())
 }

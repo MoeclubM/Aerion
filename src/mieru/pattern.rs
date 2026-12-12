@@ -498,6 +498,10 @@ fn random_usize_below(n: usize) -> Result<usize> {
 }
 
 pub(super) fn random_padding(max_len: usize) -> Result<Vec<u8>> {
+    // A full MTU leaves no choice of padding length or bytes.
+    if max_len == 0 {
+        return Ok(Vec::new());
+    }
     let len = random_usize_below(max_len + 1)?;
     let mut padding = vec![0u8; len];
     getrandom::fill(&mut padding).context("generate Mieru padding")?;

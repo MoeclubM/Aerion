@@ -64,6 +64,10 @@ enum Reference {
 
 impl Fixture {
     async fn start(link: Link, reference: Reference) -> Result<Self> {
+        Self::start_with_loss(link, reference, false).await
+    }
+
+    async fn start_with_loss(link: Link, reference: Reference, drop_open: bool) -> Result<Self> {
         aerion::tls::init_crypto();
         let proxy_ip =
             if reference == Reference::Neither && std::env::var_os("NETWORK_PROFILE").is_some() {
@@ -145,6 +149,39 @@ impl Fixture {
                 }
                 addr
             }
+        };
+        let addr = if drop_open {
+            ensure!(link == Link::MieruUdp && reference == Reference::Neither);
+            let relay = UdpSocket::bind(LOCAL).await?;
+            let listen = relay.local_addr()?;
+            fixture.tasks.spawn(async move {
+                let mut buf = vec![0; 65536];
+                let mut client = None;
+                let mut dropped = [false; 2];
+                loop {
+                    let (n, source) = relay.recv_from(&mut buf).await?;
+                    let down = source == addr;
+                    if !down {
+                        client = Some(source);
+                    }
+                    let slot = &mut dropped[usize::from(down)];
+                    // Drop the first encrypted datagram in each direction.
+                    // All other packets pass through the real UDP underlay.
+                    if !*slot {
+                        *slot = true;
+                        continue;
+                    }
+                    let destination = if down {
+                        client.context("unknown client")?
+                    } else {
+                        addr
+                    };
+                    relay.send_to(&buf[..n], destination).await?;
+                }
+            });
+            listen
+        } else {
+            addr
         };
         if reference == Reference::Client {
             drop(listener);
@@ -469,4 +506,15 @@ async fn revocation_closes_idle_tcp_and_udp_in_both_directions() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mieru_udp_recovers_after_loss_on_both_open_paths() -> Result<()> {
+    timeout(Duration::from_secs(12), async {
+        let fixture = Fixture::start_with_loss(Link::MieruUdp, Reference::Neither, true).await?;
+        exchange(fixture.socks, &[1, 1400, 32768, 131073]).await?;
+        datagrams(fixture.socks).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
 }
