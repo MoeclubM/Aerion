@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, ready};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 
 const CMD_CONNECT: u8 = 0x01;
@@ -221,14 +221,12 @@ async fn handle_trojan_udp_associate_counted(
         &ProxyTarget::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
     )
     .await?;
-    let (mut reader, writer) = tokio::io::split(server);
-    let writer = Arc::new(Mutex::new(writer));
+    let (mut reader, mut writer) = tokio::io::split(server);
     let udp = Arc::new(udp);
-    let (client_tx, mut client_rx) = mpsc::channel::<SocketAddr>(8);
+    let (client_tx, client_rx) = watch::channel(None);
 
     let udp_to_trojan = {
         let udp = udp.clone();
-        let writer = writer.clone();
         let session = session.clone();
         async move {
             let mut buffer = vec![0u8; u16::MAX as usize + 32];
@@ -237,13 +235,11 @@ async fn handle_trojan_udp_associate_counted(
                     .recv_from(&mut buffer)
                     .await
                     .context("receive SOCKS UDP packet")?;
-                let _ = client_tx.try_send(peer);
                 let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                client_tx.send_replace(Some(peer));
                 session.record_upload(payload.len()).await?;
                 let packet = encode_trojan_udp_packet(&target, payload)?;
                 writer
-                    .lock()
-                    .await
                     .write_all(&packet)
                     .await
                     .context("write Trojan UDP packet")?;
@@ -251,27 +247,7 @@ async fn handle_trojan_udp_associate_counted(
         }
     };
 
-    let trojan_to_udp = {
-        let udp = udp.clone();
-        let session = session.clone();
-        async move {
-            let mut peer = None;
-            loop {
-                tokio::select! {
-                    next_peer = client_rx.recv() => if let Some(next_peer) = next_peer { peer = Some(next_peer); },
-                    packet = read_trojan_udp_packet(&mut reader) => {
-                        let Some(packet) = packet? else { return Ok::<(), anyhow::Error>(()); };
-                        session.record_download(packet.payload.len()).await?;
-                        let response = uot::encode_socks_udp_packet(&packet.target, &packet.payload)?;
-                        let peer = peer.context("SOCKS UDP peer is not known yet")?;
-                        udp.send_to(&response, peer)
-                            .await
-                            .with_context(|| format!("send SOCKS UDP response to {peer}"))?;
-                    }
-                }
-            }
-        }
-    };
+    let trojan_to_udp = forward_udp_responses(&mut reader, &udp, client_rx, &session);
 
     let control_closed = async {
         let mut buffer = [0u8; 1];
@@ -288,10 +264,29 @@ async fn handle_trojan_udp_associate_counted(
     };
 
     tokio::select! {
+        _ = session.cancelled() => bail!("core session cancelled"),
         result = udp_to_trojan => result,
         result = trojan_to_udp => result,
         result = control_closed => result,
     }
+}
+
+async fn forward_udp_responses<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    udp: &UdpSocket,
+    peer: watch::Receiver<Option<SocketAddr>>,
+    session: &CoreSession,
+) -> Result<()> {
+    // A peer change must never cancel a partially consumed TCP frame.
+    while let Some(packet) = read_trojan_udp_packet(reader).await? {
+        session.record_download(packet.payload.len()).await?;
+        let response = uot::encode_socks_udp_packet(&packet.target, &packet.payload)?;
+        let destination = (*peer.borrow()).context("SOCKS UDP peer is not known yet")?;
+        udp.send_to(&response, destination)
+            .await
+            .with_context(|| format!("send SOCKS UDP response to {destination}"))?;
+    }
+    Ok(())
 }
 
 async fn connect_trojan_server(config: &TrojanClientConfig) -> Result<TrojanTransport> {
@@ -474,8 +469,7 @@ where
             .await
             .context("bind Trojan UDP")?,
     );
-    let (mut reader, writer) = tokio::io::split(stream);
-    let writer = Arc::new(Mutex::new(writer));
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let udp_to_remote = {
         let udp = udp.clone();
         let session = session.clone();
@@ -503,8 +497,6 @@ where
                 session.record_download(read).await?;
                 let packet = encode_trojan_udp_packet(&ProxyTarget::Ip(source), &buffer[..read])?;
                 writer
-                    .lock()
-                    .await
                     .write_all(&packet)
                     .await
                     .context("write Trojan UDP response")?;
@@ -512,6 +504,7 @@ where
         }
     };
     tokio::select! {
+        _ = session.cancelled() => bail!("core session cancelled"),
         result = udp_to_remote => result,
         result = remote_to_udp => result,
     }

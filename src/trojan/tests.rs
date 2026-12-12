@@ -38,3 +38,34 @@ fn default_fallback_is_localhost_http() {
         "127.0.0.1:80".parse().unwrap()
     );
 }
+
+#[tokio::test]
+async fn peer_updates_do_not_discard_partial_udp_frames() -> Result<()> {
+    let sender = UdpSocket::bind("127.0.0.1:0").await?;
+    let destination = UdpSocket::bind("127.0.0.1:0").await?;
+    let (tx, rx) = watch::channel(None);
+    let (mut writer, mut reader) = tokio::io::duplex(1);
+    let target = ProxyTarget::Domain("example.com".into(), 53);
+    let frame = encode_trojan_udp_packet(&target, b"reply")?;
+    let session = CoreSession::disabled();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::try_join!(
+            forward_udp_responses(&mut reader, &sender, rx, &session),
+            async {
+                writer.write_all(&frame[..4]).await?;
+                for _ in 0..20 {
+                    tx.send_replace(Some(destination.local_addr()?));
+                }
+                writer.write_all(&frame[4..]).await?;
+                writer.shutdown().await?;
+                let mut buf = [0; 128];
+                let (n, _) = destination.recv_from(&mut buf).await?;
+                assert_eq!(&buf[..n], uot::encode_socks_udp_packet(&target, b"reply")?);
+                Ok::<_, anyhow::Error>(())
+            }
+        )?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}

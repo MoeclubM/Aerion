@@ -48,3 +48,46 @@ include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/performance/websocket.rs"
 ));
+
+#[tokio::test]
+async fn ping_between_fragments_gets_a_mask_correct_pong() -> Result<()> {
+    for role in [WebSocketRole::Client, WebSocketRole::Server] {
+        let (io, mut peer) = tokio::io::duplex(16);
+        let mut ws = WebSocketStream::new(io, role);
+        let mask = matches!(role, WebSocketRole::Server);
+        let mut first = build_frame(OPCODE_BINARY, b"a", mask)?;
+        first[0] &= 0x7f;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::try_join!(
+                async {
+                    peer.write_all(&first).await?;
+                    peer.write_all(&build_frame(OPCODE_PING, b"ping", mask)?)
+                        .await?;
+                    let pong = read_frame(&mut peer).await?.context("pong")?;
+                    assert_eq!(pong.opcode, OPCODE_PONG);
+                    assert_eq!(pong.payload, b"ping");
+                    assert_ne!(pong.masked, mask);
+                    peer.write_all(&build_frame(OPCODE_CONTINUATION, b"b", mask)?)
+                        .await?;
+                    Ok::<_, anyhow::Error>(())
+                },
+                async {
+                    let mut buf = [0; 2];
+                    ws.read_exact(&mut buf).await?;
+                    assert_eq!(&buf, b"ab");
+                    Ok::<_, anyhow::Error>(())
+                }
+            )
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_truncated_header_and_fragmented_ping() {
+    for bytes in [&[0x82u8][..], &[0x09, 0], &[0x89, 126], &[0xc2, 0]] {
+        assert!(read_frame(&mut &bytes[..]).await.is_err());
+    }
+    assert!(!vless_http::has_status("HTTP/1.1 1010 Bad", "101"));
+}

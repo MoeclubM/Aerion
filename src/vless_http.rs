@@ -15,7 +15,7 @@ where
     write_upgrade_request(stream, transport, default_host, &[]).await?;
     let response = read_http_head(stream).await?;
     ensure!(
-        response.starts_with("HTTP/1.1 101") || response.starts_with("HTTP/1.0 101"),
+        has_status(&response, "101"),
         "VLESS HTTPUpgrade server returned non-101 response: {}",
         response.lines().next().unwrap_or_default()
     );
@@ -93,6 +93,15 @@ where
             return String::from_utf8(head).context("decode HTTP upgrade header");
         }
     }
+}
+
+pub(crate) fn has_status(head: &str, status: &str) -> bool {
+    let mut parts = head
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_ascii_whitespace();
+    matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) && parts.next() == Some(status)
 }
 
 pub fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {

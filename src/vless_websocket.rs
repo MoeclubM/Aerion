@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose};
 use sha1::{Digest, Sha1};
 use std::pin::Pin;
-use std::task::{Context as TaskContext, Poll, ready};
+use std::task::{Context as TaskContext, Poll, Waker, ready};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf, split,
 };
@@ -28,7 +28,7 @@ pub struct WebSocketStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    reader: mpsc::Receiver<Result<Vec<u8>, String>>,
+    reader: mpsc::Receiver<Result<WebSocketFrame, String>>,
     current: Vec<u8>,
     current_pos: usize,
     writer: WriteHalf<S>,
@@ -37,6 +37,9 @@ where
     pending_pos: usize,
     pending_payload_len: Option<usize>,
     close_sent: bool,
+    pong_pending: bool,
+    write_waiter: Option<Waker>,
+    read_waiter: Option<Waker>,
     read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -48,6 +51,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Drop for WebSocketStrea
 
 struct WebSocketFrame {
     opcode: u8,
+    masked: bool,
+    fin: bool,
     payload: Vec<u8>,
 }
 
@@ -72,7 +77,7 @@ where
     .await?;
     let response = vless_http::read_http_head(&mut stream).await?;
     ensure!(
-        response.starts_with("HTTP/1.1 101") || response.starts_with("HTTP/1.0 101"),
+        vless_http::has_status(&response, "101"),
         "VLESS WebSocket server returned non-101 response: {}",
         response.lines().next().unwrap_or_default()
     );
@@ -109,6 +114,14 @@ where
     vless_http::ensure_upgrade_headers(&request, "websocket")?;
     let key = vless_http::header_value(&request, "Sec-WebSocket-Key")
         .context("VLESS WebSocket request missing Sec-WebSocket-Key")?;
+    ensure!(
+        vless_http::header_value(request, "Sec-WebSocket-Version") == Some("13"),
+        "unsupported WebSocket version"
+    );
+    ensure!(
+        general_purpose::STANDARD.decode(key)?.len() == 16,
+        "invalid WebSocket key length"
+    );
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
         websocket_accept(key)
@@ -130,9 +143,9 @@ where
 {
     fn new(stream: S, role: WebSocketRole) -> Self {
         let (reader, writer) = split(stream);
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = mpsc::channel(4);
         let read_task = tokio::spawn(async move {
-            if let Err(error) = read_frames(reader, tx.clone()).await {
+            if let Err(error) = read_frames(reader, tx.clone(), role).await {
                 let _ = tx.send(Err(format!("{error:?}"))).await;
             }
         });
@@ -146,39 +159,55 @@ where
             pending_pos: 0,
             pending_payload_len: None,
             close_sent: false,
+            pong_pending: false,
+            write_waiter: None,
+            read_waiter: None,
             read_task,
         }
     }
 
+    // Pongs and data share the same frame buffer. A read can finish a
+    // partially written data frame, but only poll_write may acknowledge it.
     fn poll_pending(
-        mut self: Pin<&mut Self>,
+        &mut self,
         cx: &mut TaskContext<'_>,
+        reading: bool,
     ) -> Poll<std::io::Result<()>> {
-        let Self {
-            writer,
-            pending_write,
-            pending_pos,
-            ..
-        } = &mut *self;
-        while *pending_pos < pending_write.len() {
-            let written = if *pending_pos == 0 {
-                // Keep the bulk-write path's independent input buffer; only
-                // resumed partial writes borrow the remaining frame directly.
-                let packet = pending_write.to_vec();
-                ready!(Pin::new(&mut *writer).poll_write(cx, &packet))?
-            } else {
-                ready!(Pin::new(&mut *writer).poll_write(cx, &pending_write[*pending_pos..]))?
-            };
-            if written == 0 {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "write websocket frame",
-                )));
+        let result = self.drain_frames(cx);
+        let (own, other) = if reading {
+            (&mut self.read_waiter, &mut self.write_waiter)
+        } else {
+            (&mut self.write_waiter, &mut self.read_waiter)
+        };
+        // The socket remembers only the last writer's waker. Wake the
+        // opposite half as well when either side finishes the shared write.
+        if result.is_pending() {
+            *own = Some(cx.waker().clone());
+        } else {
+            *own = None;
+            if let Some(waiter) = other.take() {
+                waiter.wake();
             }
-            *pending_pos += written;
         }
-        pending_write.clear();
-        *pending_pos = 0;
+        result
+    }
+
+    fn drain_frames(&mut self, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        while self.pending_pos < self.pending_write.len() {
+            let n = ready!(
+                Pin::new(&mut self.writer).poll_write(cx, &self.pending_write[self.pending_pos..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.pending_pos += n;
+        }
+        self.pending_write.clear();
+        self.pending_pos = 0;
+        if self.pong_pending {
+            ready!(Pin::new(&mut self.writer).poll_flush(cx))?;
+            self.pong_pending = false;
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -192,7 +221,13 @@ where
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
+            if self.pong_pending {
+                ready!(self.poll_pending(cx, true))?;
+            }
             if self.current_pos < self.current.len() {
                 let len = buf.remaining().min(self.current.len() - self.current_pos);
                 let end = self.current_pos + len;
@@ -205,9 +240,16 @@ where
                 return Poll::Ready(Ok(()));
             }
             match ready!(Pin::new(&mut self.reader).poll_recv(cx)) {
-                Some(Ok(payload)) if payload.is_empty() => continue,
-                Some(Ok(payload)) => {
-                    self.current = payload;
+                Some(Ok(frame)) if frame.opcode == OPCODE_PING => {
+                    if !self.close_sent {
+                        let masked = matches!(self.role, WebSocketRole::Client);
+                        append_frame(&mut self.pending_write, OPCODE_PONG, &frame.payload, masked)
+                            .map_err(std::io::Error::other)?;
+                        self.pong_pending = true;
+                    }
+                }
+                Some(Ok(frame)) => {
+                    self.current = frame.payload;
                     self.current_pos = 0;
                 }
                 Some(Err(error)) => {
@@ -234,24 +276,24 @@ where
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if self.close_sent {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
         if self.pending_payload_len.is_none() {
-            ready!(self.as_mut().poll_pending(cx))?;
-            self.pending_write = build_frame(
-                OPCODE_BINARY,
-                buf,
-                matches!(self.role, WebSocketRole::Client),
-            )
-            .map_err(std::io::Error::other)?;
+            ready!(self.poll_pending(cx, false))?;
+            let masked = matches!(self.role, WebSocketRole::Client);
+            append_frame(&mut self.pending_write, OPCODE_BINARY, buf, masked)
+                .map_err(std::io::Error::other)?;
             self.pending_payload_len = Some(buf.len());
         }
         // A resumed poll completes the existing frame and acknowledges it once.
         // Keep writes immediate for protocol handshakes that then await a reply.
-        ready!(self.as_mut().poll_pending(cx))?;
+        ready!(self.poll_pending(cx, false))?;
         Poll::Ready(Ok(self.pending_payload_len.take().unwrap()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        ready!(self.as_mut().poll_pending(cx))?;
+        ready!(self.poll_pending(cx, false))?;
         self.pending_payload_len = None;
         Pin::new(&mut self.writer).poll_flush(cx)
     }
@@ -260,44 +302,58 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        ready!(self.as_mut().poll_pending(cx))?;
+        ready!(self.poll_pending(cx, false))?;
         self.pending_payload_len = None;
         if !self.close_sent {
-            self.pending_write = build_frame(
-                OPCODE_CLOSE,
-                &[],
-                matches!(self.role, WebSocketRole::Client),
-            )
-            .map_err(std::io::Error::other)?;
+            let masked = matches!(self.role, WebSocketRole::Client);
+            append_frame(&mut self.pending_write, OPCODE_CLOSE, &[], masked)
+                .map_err(std::io::Error::other)?;
             self.close_sent = true;
         }
-        ready!(self.as_mut().poll_pending(cx))?;
+        ready!(self.poll_pending(cx, false))?;
         Pin::new(&mut self.writer).poll_flush(cx)
     }
 }
 
 async fn read_frames<S>(
     mut reader: ReadHalf<S>,
-    sender: mpsc::Sender<Result<Vec<u8>, String>>,
+    sender: mpsc::Sender<Result<WebSocketFrame, String>>,
+    role: WebSocketRole,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    loop {
-        let Some(frame) = read_frame(&mut reader).await? else {
-            return Ok(());
-        };
+    let mut fragmented = false;
+    while let Some(frame) = read_frame(&mut reader).await? {
+        ensure!(
+            frame.masked == matches!(role, WebSocketRole::Server),
+            "invalid WebSocket mask direction"
+        );
         match frame.opcode {
             OPCODE_BINARY | OPCODE_TEXT | OPCODE_CONTINUATION => {
-                if sender.send(Ok(frame.payload)).await.is_err() {
-                    return Ok(());
+                ensure!(
+                    fragmented == (frame.opcode == OPCODE_CONTINUATION),
+                    "invalid WebSocket continuation"
+                );
+                fragmented = !frame.fin;
+                if frame.payload.is_empty() {
+                    continue;
                 }
             }
-            OPCODE_CLOSE => return Ok(()),
-            OPCODE_PING | OPCODE_PONG => {}
+            OPCODE_CLOSE => {
+                ensure!(frame.payload.len() != 1, "invalid WebSocket close payload");
+                return Ok(());
+            }
+            OPCODE_PING => {}
+            OPCODE_PONG => continue,
             other => bail!("unsupported WebSocket opcode {other:#x}"),
         }
+        if sender.send(Ok(frame)).await.is_err() {
+            return Ok(());
+        }
     }
+    ensure!(!fragmented, "truncated fragmented WebSocket message");
+    Ok(())
 }
 
 async fn read_frame<R>(reader: &mut R) -> Result<Option<WebSocketFrame>>
@@ -305,12 +361,20 @@ where
     R: AsyncRead + Unpin,
 {
     let mut header = [0u8; 2];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error).context("read WebSocket frame header"),
+    if reader.read(&mut header[..1]).await? == 0 {
+        return Ok(None);
     }
+    reader
+        .read_exact(&mut header[1..])
+        .await
+        .context("truncated WebSocket frame header")?;
     let opcode = header[0] & 0x0f;
+    let fin = header[0] & 0x80 != 0;
+    ensure!(header[0] & 0x70 == 0, "unexpected WebSocket RSV bits");
+    ensure!(
+        opcode < 8 || (fin && header[1] & 0x7f <= 125),
+        "invalid WebSocket control frame"
+    );
     let masked = header[1] & 0x80 != 0;
     let mut len = u64::from(header[1] & 0x7f);
     if len == 126 {
@@ -329,7 +393,7 @@ where
         len = u64::from_be_bytes(bytes);
     }
     ensure!(
-        len as usize <= MAX_WEBSOCKET_FRAME,
+        len <= MAX_WEBSOCKET_FRAME as u64,
         "WebSocket frame length {len} exceeds {MAX_WEBSOCKET_FRAME}"
     );
     let mut mask = [0u8; 4];
@@ -351,16 +415,21 @@ where
             *byte ^= mask[index % 4];
         }
     }
-    Ok(Some(WebSocketFrame { opcode, payload }))
+    Ok(Some(WebSocketFrame {
+        opcode,
+        payload,
+        masked,
+        fin,
+    }))
 }
 
-fn build_frame(opcode: u8, payload: &[u8], masked: bool) -> Result<Vec<u8>> {
+fn append_frame(frame: &mut Vec<u8>, opcode: u8, payload: &[u8], masked: bool) -> Result<()> {
     ensure!(
         payload.len() <= MAX_WEBSOCKET_FRAME,
         "WebSocket payload length {} exceeds {MAX_WEBSOCKET_FRAME}",
         payload.len()
     );
-    let mut frame = Vec::with_capacity(payload.len() + 16);
+    frame.reserve(payload.len() + 14);
     frame.push(0x80 | opcode);
     let mask_bit = if masked { 0x80 } else { 0 };
     match payload.len() {
@@ -387,6 +456,13 @@ fn build_frame(opcode: u8, payload: &[u8], masked: bool) -> Result<Vec<u8>> {
     } else {
         frame.extend_from_slice(payload);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn build_frame(opcode: u8, payload: &[u8], masked: bool) -> Result<Vec<u8>> {
+    let mut frame = Vec::new();
+    append_frame(&mut frame, opcode, payload, masked)?;
     Ok(frame)
 }
 
