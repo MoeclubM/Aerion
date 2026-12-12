@@ -1,9 +1,9 @@
 use crate::vless_transport::VlessTransportConfig;
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, ensure};
 use bytes::{Buf as _, Bytes};
-use std::future::poll_fn;
+use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context as TaskContext, Poll};
+use std::task::{Context as TaskContext, Poll, ready};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
 };
@@ -14,7 +14,21 @@ const MAX_GRPC_FRAME: usize = 16 * 1024 * 1024;
 
 pub struct H2TransportStream {
     reader: DuplexStream,
-    writer: DuplexStream,
+    receive: Option<tokio::task::JoinHandle<Result<()>>>,
+    sender: h2::SendStream<Bytes>,
+    grpc: bool,
+    server: bool,
+    closed: bool,
+}
+
+impl Drop for H2TransportStream {
+    fn drop(&mut self) {
+        // The receive pump may be idle waiting for the next remote DATA
+        // frame or for response headers. Dropping the local pipe cannot wake it.
+        if let Some(task) = self.receive.take() {
+            task.abort();
+        }
+    }
 }
 
 impl AsyncRead for H2TransportStream {
@@ -23,7 +37,22 @@ impl AsyncRead for H2TransportStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.reader).poll_read(cx, buf)
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let initial = buf.filled().len();
+        ready!(Pin::new(&mut self.reader).poll_read(cx, buf))?;
+        if buf.filled().len() == initial
+            && let Some(task) = &mut self.receive
+        {
+            // Drain all already accepted bytes before surfacing a transport error.
+            let result = ready!(Pin::new(task).poll(cx));
+            self.receive = None;
+            result
+                .map_err(std::io::Error::other)?
+                .map_err(std::io::Error::other)?;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -33,18 +62,71 @@ impl AsyncWrite for H2TransportStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.writer).poll_write(cx, buf)
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.closed {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        let want = buf.len().min(COPY_BUFFER_LEN);
+        // Write directly into h2. Flow control gates every submission. A tiny
+        // window can buffer at most one hunk's protobuf/gRPC header overhead.
+        let overhead = if self.grpc { 9 } else { 0 };
+        self.sender.reserve_capacity(want + overhead);
+        let available = if self.sender.capacity() > 0 {
+            self.sender.capacity()
+        } else {
+            match ready!(self.sender.poll_capacity(cx)) {
+                Some(Ok(0)) => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Some(Ok(n)) => n,
+                Some(Err(e)) => return Poll::Ready(Err(std::io::Error::other(e))),
+                None => return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+            }
+        };
+        let n = want.min(if self.grpc {
+            available.saturating_sub(9).max(1)
+        } else {
+            available
+        });
+        let data = if self.grpc {
+            encode_grpc_frame(&buf[..n])
+        } else {
+            Bytes::copy_from_slice(&buf[..n])
+        };
+        self.sender
+            .send_data(data, false)
+            .map_err(std::io::Error::other)?;
+        Poll::Ready(Ok(n))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.writer).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        // No intermediate write pipe. Every accepted frame is already in h2.
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
+        _cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.writer).poll_shutdown(cx)
+        if !self.closed {
+            // grpc-status is a response trailer, never a request trailer.
+            if self.grpc && self.server {
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                self.sender
+                    .send_trailers(trailers)
+                    .map_err(std::io::Error::other)?;
+            } else {
+                self.sender
+                    .send_data(Bytes::new(), true)
+                    .map_err(std::io::Error::other)?;
+            }
+            self.closed = true;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -186,7 +268,11 @@ fn ensure_http2_request(
     parts: &http::request::Parts,
     transport: &VlessTransportConfig,
 ) -> Result<()> {
-    let path = parts.uri.path();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
     ensure!(
         path == transport.path,
         "unexpected VLESS HTTP/2 path {path}, expected {}",
@@ -260,31 +346,23 @@ fn stream_from_h2_parts(
     sender: h2::SendStream<Bytes>,
     grpc: bool,
 ) -> H2TransportStream {
-    let (body_sink, reader) = duplex(PIPE_CAPACITY);
-    let (writer, body_source) = duplex(PIPE_CAPACITY);
-
-    tokio::spawn(async move {
-        let result = if grpc {
-            pump_grpc_body_to_pipe(H2BodyReader::new(body), body_sink).await
+    let (sink, reader) = duplex(PIPE_CAPACITY);
+    let receive = tokio::spawn(async move {
+        let body = H2BodyReader::new(body);
+        if grpc {
+            pump_grpc_body_to_pipe(body, sink, false).await
         } else {
-            pump_h2_body_to_pipe(H2BodyReader::new(body), body_sink).await
-        };
-        if let Err(error) = result {
-            tracing::warn!("VLESS h2 response body pump failed: {error:?}");
+            pump_h2_body_to_pipe(body, sink).await
         }
     });
-    tokio::spawn(async move {
-        let result = if grpc {
-            pump_pipe_to_grpc_body(body_source, sender).await
-        } else {
-            pump_pipe_to_h2_body(body_source, sender).await
-        };
-        if let Err(error) = result {
-            tracing::warn!("VLESS h2 request body pump failed: {error:?}");
-        }
-    });
-
-    H2TransportStream { reader, writer }
+    H2TransportStream {
+        reader,
+        receive: Some(receive),
+        sender,
+        grpc,
+        server: true,
+        closed: false,
+    }
 }
 
 fn stream_from_client_parts(
@@ -292,27 +370,16 @@ fn stream_from_client_parts(
     sender: h2::SendStream<Bytes>,
     grpc: bool,
 ) -> H2TransportStream {
-    let (body_sink, reader) = duplex(PIPE_CAPACITY);
-    let (writer, body_source) = duplex(PIPE_CAPACITY);
-
-    tokio::spawn(async move {
-        let result = pump_client_response(response, body_sink, grpc).await;
-        if let Err(error) = result {
-            tracing::warn!("VLESS h2 client response pump failed: {error:?}");
-        }
-    });
-    tokio::spawn(async move {
-        let result = if grpc {
-            pump_pipe_to_grpc_body(body_source, sender).await
-        } else {
-            pump_pipe_to_h2_body(body_source, sender).await
-        };
-        if let Err(error) = result {
-            tracing::warn!("VLESS h2 client request body pump failed: {error:?}");
-        }
-    });
-
-    H2TransportStream { reader, writer }
+    let (sink, reader) = duplex(PIPE_CAPACITY);
+    let receive = tokio::spawn(pump_client_response(response, sink, grpc));
+    H2TransportStream {
+        reader,
+        receive: Some(receive),
+        sender,
+        grpc,
+        server: false,
+        closed: false,
+    }
 }
 
 async fn pump_client_response(
@@ -339,7 +406,13 @@ async fn pump_client_response(
                     .starts_with("application/grpc+"),
             "VLESS gRPC response has invalid content-type {content_type}"
         );
-        return pump_grpc_body_to_pipe(H2BodyReader::new(response.into_body()), sink).await;
+        let header_status = grpc_status(response.headers())?;
+        return pump_grpc_body_to_pipe(
+            H2BodyReader::new(response.into_body()),
+            sink,
+            !header_status,
+        )
+        .await;
     }
     pump_h2_body_to_pipe(H2BodyReader::new(response.into_body()), sink).await
 }
@@ -355,129 +428,46 @@ where
     Ok(())
 }
 
-async fn pump_grpc_body_to_pipe<R>(mut reader: R, mut sink: DuplexStream) -> Result<()>
-where
-    R: AsyncRead + Unpin,
-{
-    loop {
-        let Some(payload) = read_grpc_frame(&mut reader).await? else {
-            sink.shutdown().await.ok();
-            return Ok(());
-        };
+fn grpc_status(headers: &http::HeaderMap) -> Result<bool> {
+    let Some(status) = headers.get("grpc-status") else {
+        return Ok(false);
+    };
+    ensure!(status == "0", "gRPC endpoint returned status {status:?}");
+    Ok(true)
+}
+
+async fn pump_grpc_body_to_pipe(
+    mut reader: H2BodyReader,
+    mut sink: DuplexStream,
+    require_status: bool,
+) -> Result<()> {
+    while let Some(payload) = read_grpc_frame(&mut reader).await? {
         sink.write_all(&payload)
             .await
-            .context("write VLESS gRPC payload into pipe")?;
+            .context("write gRPC payload into pipe")?;
     }
-}
-
-async fn pump_pipe_to_h2_body(
-    mut source: DuplexStream,
-    mut sender: h2::SendStream<Bytes>,
-) -> Result<()> {
-    let mut buffer = [0u8; COPY_BUFFER_LEN];
-    loop {
-        let read = source
-            .read(&mut buffer)
-            .await
-            .context("read VLESS HTTP/2 payload")?;
-        if read == 0 {
-            send_h2_data(&mut sender, Bytes::new(), true)
-                .await
-                .context("finish VLESS HTTP/2 body")?;
-            return Ok(());
-        }
-        send_h2_data(&mut sender, Bytes::copy_from_slice(&buffer[..read]), false)
-            .await
-            .context("write VLESS HTTP/2 payload")?;
-    }
-}
-
-async fn pump_pipe_to_grpc_body(
-    mut source: DuplexStream,
-    mut sender: h2::SendStream<Bytes>,
-) -> Result<()> {
-    let mut buffer = [0u8; COPY_BUFFER_LEN];
-    loop {
-        let read = source
-            .read(&mut buffer)
-            .await
-            .context("read VLESS gRPC payload")?;
-        if read == 0 {
-            send_grpc_trailers(&mut sender, "0", None)
-                .await
-                .context("finish VLESS gRPC body")?;
-            return Ok(());
-        }
-        send_h2_data(&mut sender, encode_grpc_frame(&buffer[..read]), false)
-            .await
-            .context("write VLESS gRPC payload")?;
-    }
-}
-
-async fn send_h2_data(
-    sender: &mut h2::SendStream<Bytes>,
-    data: Bytes,
-    end_of_stream: bool,
-) -> Result<()> {
-    if data.is_empty() {
-        sender
-            .send_data(data, end_of_stream)
-            .context("write empty VLESS h2 data frame")?;
-        return Ok(());
-    }
-    let mut offset = 0usize;
-    while offset < data.len() {
-        sender.reserve_capacity(data.len() - offset);
-        let capacity = poll_fn(|cx| sender.poll_capacity(cx))
-            .await
-            .ok_or_else(|| anyhow!("VLESS h2 stream closed"))?
-            .context("reserve VLESS h2 capacity")?;
-        if capacity == 0 {
-            tokio::task::yield_now().await;
-            continue;
-        }
-        let take = capacity.min(data.len() - offset);
-        let end = end_of_stream && offset + take == data.len();
-        sender
-            .send_data(data.slice(offset..offset + take), end)
-            .context("write VLESS h2 data frame")?;
-        offset += take;
-    }
+    let trailers = reader.body.trailers().await.context("read gRPC trailers")?;
+    let status = trailers
+        .as_ref()
+        .map(grpc_status)
+        .transpose()?
+        .unwrap_or(false);
+    ensure!(!require_status || status, "missing gRPC response status");
     Ok(())
 }
 
-async fn send_grpc_trailers(
-    sender: &mut h2::SendStream<Bytes>,
-    grpc_status: &str,
-    grpc_message: Option<&str>,
-) -> Result<()> {
-    let mut trailers = http::HeaderMap::new();
-    trailers.insert(
-        "grpc-status",
-        http::HeaderValue::from_str(grpc_status).context("encode gRPC status trailer")?,
-    );
-    if let Some(message) = grpc_message.filter(|value| !value.is_empty()) {
-        trailers.insert(
-            "grpc-message",
-            http::HeaderValue::from_str(message).context("encode gRPC message trailer")?,
-        );
-    }
-    sender
-        .send_trailers(trailers)
-        .context("write gRPC trailers")?;
-    Ok(())
-}
-
-async fn read_grpc_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
+async fn read_grpc_frame<R>(reader: &mut R) -> Result<Option<Bytes>>
 where
     R: AsyncRead + Unpin,
 {
     let mut header = [0u8; 5];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error).context("read gRPC frame header"),
+    if reader.read(&mut header[..1]).await? == 0 {
+        return Ok(None);
     }
+    reader
+        .read_exact(&mut header[1..])
+        .await
+        .context("truncated gRPC frame header")?;
     ensure!(header[0] == 0, "compressed gRPC messages are not supported");
     let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     ensure!(
@@ -489,28 +479,30 @@ where
         .read_exact(&mut message)
         .await
         .context("read gRPC frame payload")?;
+    if message.is_empty() {
+        return Ok(Some(Bytes::new()));
+    }
     let mut cursor = 0usize;
     let key = read_varint(&message, &mut cursor).context("read gRPC hunk field key")?;
     ensure!(key == 0x0a, "unsupported gRPC hunk field key {key:#x}");
     let data_len = read_varint(&message, &mut cursor).context("read gRPC hunk length")?;
     let data_len = usize::try_from(data_len).context("gRPC hunk length does not fit usize")?;
     ensure!(
-        cursor + data_len == message.len(),
+        data_len == message.len() - cursor,
         "invalid gRPC hunk payload length"
     );
-    Ok(Some(message[cursor..cursor + data_len].to_vec()))
+    Ok(Some(Bytes::from(message).slice(cursor..)))
 }
 
 fn encode_grpc_frame(payload: &[u8]) -> Bytes {
-    let mut message = Vec::with_capacity(payload.len() + 8);
-    message.push(0x0a);
-    write_varint(payload.len() as u64, &mut message);
-    message.extend_from_slice(payload);
-
-    let mut frame = Vec::with_capacity(message.len() + 5);
-    frame.push(0);
-    frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&message);
+    // Reserve the size prefix and fill it after encoding the hunk in place.
+    let mut frame = Vec::with_capacity(payload.len() + 11);
+    frame.extend_from_slice(&[0; 5]);
+    frame.push(0x0a);
+    write_varint(payload.len() as u64, &mut frame);
+    frame.extend_from_slice(payload);
+    let size = (frame.len() - 5) as u32;
+    frame[1..5].copy_from_slice(&size.to_be_bytes());
     Bytes::from(frame)
 }
 
@@ -521,6 +513,7 @@ fn read_varint(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
         ensure!(*cursor < bytes.len(), "truncated gRPC varint");
         let byte = bytes[*cursor];
         *cursor += 1;
+        ensure!(shift != 63 || byte <= 1, "gRPC varint overflow");
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Ok(value);
@@ -572,7 +565,10 @@ impl AsyncRead for H2BodyReader {
             }
             match self.body.poll_data(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
-                    let _ = self.body.flow_control().release_capacity(bytes.len());
+                    self.body
+                        .flow_control()
+                        .release_capacity(bytes.len())
+                        .map_err(std::io::Error::other)?;
                     if bytes.is_empty() {
                         continue;
                     }
@@ -589,12 +585,11 @@ impl AsyncRead for H2BodyReader {
 }
 
 fn normalize_host(host: &str) -> String {
-    host.trim()
-        .trim_end_matches('.')
-        .split_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or_else(|| host.trim().trim_end_matches('.'))
-        .to_ascii_lowercase()
+    let host = host.trim();
+    match host.parse::<http::uri::Authority>() {
+        Ok(authority) => authority.host().trim_end_matches('.').to_ascii_lowercase(),
+        Err(_) => host.to_ascii_lowercase(),
+    }
 }
 
 #[cfg(test)]

@@ -29,7 +29,8 @@ async fn wait_ready(addr: SocketAddr) -> Result<()> {
 
 async fn exercise(mode: &str, xray_server: bool) -> Result<()> {
     let echo = TcpListener::bind("127.0.0.1:0").await?;
-    let target = ProxyTarget::Ip(echo.local_addr()?);
+    let echo_addr = echo.local_addr()?;
+    let target = ProxyTarget::Ip(echo_addr);
     let endpoint = available_addr().await?;
     let transport =
         VlessTransportConfig::xhttp(Some("/transport".into()), None, vec![], Some(mode.into()))?;
@@ -40,7 +41,10 @@ async fn exercise(mode: &str, xray_server: bool) -> Result<()> {
             json!({
                 "inbounds":[{"listen":"127.0.0.1","port":endpoint.port(),"protocol":"vless",
                     "settings":{"clients":[{"id":UUID}],"decryption":"none"},"streamSettings":settings}],
-                "outbounds":[{"protocol":"freedom"}]
+                "outbounds":[{"protocol":"freedom","settings":{"finalRules":[
+                    {"action":"allow","network":"tcp","ip":["127.0.0.1/32"],"port":echo_addr.port()},
+                    {"action":"block"}
+                ]}}]
             }),
             endpoint,
         )
