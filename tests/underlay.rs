@@ -1,0 +1,348 @@
+//! End-to-end tests through the actual SOCKS entrypoints. No public network
+//! destinations. Reference executables and network profiles are supplied by CI.
+use aerion::{
+    ClientConfig, MieruClientConfig, MieruServerConfig, MieruTransport, ProxyCore, ServerConfig,
+    padding::PaddingScheme, protocol::ProxyTarget,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::json;
+use std::{
+    net::SocketAddr,
+    process::{Child, Command},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    task::JoinSet,
+    time::timeout,
+};
+
+const USER: &str = "loopback";
+const PASS: &str = "loopback-test-only";
+const LOCAL: &str = "127.0.0.1:0";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    AnyTls,
+    MieruTcp,
+    MieruUdp,
+}
+const LINKS: [Link; 3] = [Link::AnyTls, Link::MieruTcp, Link::MieruUdp];
+impl Link {
+    fn transport(self) -> MieruTransport {
+        if self == Self::MieruUdp {
+            MieruTransport::Udp
+        } else {
+            MieruTransport::Tcp
+        }
+    }
+}
+
+struct Fixture {
+    socks: SocketAddr,
+    tasks: JoinSet<Result<()>>,
+    child: Option<Child>,
+    temp: tempfile::TempDir,
+    client: ProxyCore,
+    server: ProxyCore,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reference {
+    Neither,
+    Client,
+    Server,
+}
+
+impl Fixture {
+    async fn start(link: Link, reference: Reference) -> Result<Self> {
+        aerion::tls::init_crypto();
+        let proxy_ip = if reference == Reference::Neither {
+            "127.0.0.2:0"
+        } else {
+            LOCAL
+        };
+        let listener = TcpListener::bind(LOCAL).await?;
+        let socks = listener.local_addr()?;
+        let mut fixture = Self {
+            socks,
+            tasks: JoinSet::new(),
+            child: None,
+            temp: tempfile::tempdir()?,
+            client: ProxyCore::from_credentials(
+                if link == Link::AnyTls { PASS } else { USER },
+                &[],
+            ),
+            server: ProxyCore::from_credentials(PASS, &[]),
+        };
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let addr = if link == Link::AnyTls {
+            let tcp = TcpListener::bind(proxy_ip).await?;
+            let addr = tcp.local_addr()?;
+            if reference != Reference::Server {
+                fixture.tasks.spawn(aerion::run_server_listener_with_core(
+                    tcp,
+                    ServerConfig {
+                        listen: addr,
+                        password: PASS.into(),
+                        users: vec![],
+                        cert_path: Default::default(),
+                        key_path: Default::default(),
+                        certificates: vec![cert.cert.pem()],
+                        key: Some(cert.signing_key.serialize_pem()),
+                        padding_scheme: PaddingScheme::default_lines(),
+                        heartbeat_interval_secs: 2,
+                        ech: None,
+                    },
+                    fixture.server.clone(),
+                ));
+            }
+            addr
+        } else {
+            let config = |addr| MieruServerConfig {
+                listen: addr,
+                username: USER.into(),
+                password: PASS.into(),
+                users: vec![],
+                mtu: 1400,
+                user_hint_mandatory: false,
+                transport: link.transport(),
+                traffic_pattern: None,
+            };
+            if link == Link::MieruUdp {
+                let udp = UdpSocket::bind(proxy_ip).await?;
+                let addr = udp.local_addr()?;
+                if reference != Reference::Server {
+                    fixture
+                        .tasks
+                        .spawn(aerion::run_mieru_packet_server_socket_with_core(
+                            udp,
+                            config(addr),
+                            fixture.server.clone(),
+                        ));
+                }
+                addr
+            } else {
+                let tcp = TcpListener::bind(proxy_ip).await?;
+                let addr = tcp.local_addr()?;
+                if reference != Reference::Server {
+                    fixture
+                        .tasks
+                        .spawn(aerion::run_mieru_server_listener_with_core(
+                            tcp,
+                            config(addr),
+                            fixture.server.clone(),
+                        ));
+                }
+                addr
+            }
+        };
+        if reference == Reference::Client {
+            drop(listener);
+        } else if link == Link::AnyTls {
+            fixture.tasks.spawn(aerion::run_client_listener(
+                listener,
+                ClientConfig {
+                    listen: socks,
+                    server_host: addr.ip().to_string(),
+                    server_port: addr.port(),
+                    password: PASS.into(),
+                    sni: "localhost".into(),
+                    // The reference CLI always generates a fresh, self-signed identity.
+                    insecure: reference == Reference::Server,
+                    client_fingerprint: None,
+                    ca_cert_paths: vec![],
+                    ca_certificates: vec![cert.cert.pem()],
+                    disable_system_roots: true,
+                    pinned_cert_sha256: vec![],
+                    padding_scheme: PaddingScheme::default_lines(),
+                    heartbeat_interval_secs: 2,
+                },
+                Some(fixture.client.clone()),
+            ));
+        } else {
+            fixture
+                .tasks
+                .spawn(aerion::run_mieru_client_listener_with_core(
+                    listener,
+                    MieruClientConfig {
+                        listen: socks,
+                        server_host: addr.ip().to_string(),
+                        server_port: addr.port(),
+                        username: USER.into(),
+                        password: PASS.into(),
+                        hashed_password: None,
+                        mtu: 1400,
+                        transport: link.transport(),
+                        traffic_pattern: None,
+                    },
+                    Some(fixture.client.clone()),
+                ));
+        }
+        if reference != Reference::Neither {
+            fixture.start_reference(link, reference, addr).await?;
+        }
+        Ok(fixture)
+    }
+
+    async fn start_reference(
+        &mut self,
+        link: Link,
+        reference: Reference,
+        addr: SocketAddr,
+    ) -> Result<()> {
+        let client = reference == Reference::Client;
+        let bin = std::path::PathBuf::from(std::env::var("UNDERLAY_BIN")?);
+        let listen = if client { self.socks } else { addr };
+        let mut cmd = if link == Link::AnyTls {
+            let mut c = Command::new(bin.join(if client {
+                "anytls-client"
+            } else {
+                "anytls-server"
+            }));
+            c.args(["-l", &listen.to_string(), "-p", PASS]);
+            if client {
+                c.args(["-s", &addr.to_string(), "-sni", "localhost"]);
+            }
+            c
+        } else {
+            let binding =
+                json!([{"port":addr.port(),"protocol":if link==Link::MieruUdp {"UDP"}else{"TCP"}}]);
+            let cfg = if client {
+                json!({"profiles":[{"profileName":"test","user":{"name":USER,"password":PASS},
+                "servers":[{"ipAddress":addr.ip().to_string(),"portBindings":binding}]}],
+                "activeProfile":"test","socks5Port":self.socks.port(),"advancedSettings":{"noCheckUpdate":true},"loggingLevel":"INFO"})
+            } else {
+                json!({"listenIPAddress":"127.0.0.1","portBindings":binding,"users":[{"name":USER,"password":PASS,"allowLoopbackIP":true}],"loggingLevel":"INFO"})
+            };
+            let path = self.temp.path().join("config.json");
+            std::fs::write(&path, serde_json::to_vec(&cfg)?)?;
+            let mut c = Command::new(bin.join(if client { "mieru" } else { "mita" }));
+            c.arg("run")
+                .env(
+                    if client {
+                        "MIERU_CONFIG_JSON_FILE"
+                    } else {
+                        "MITA_CONFIG_JSON_FILE"
+                    },
+                    path,
+                )
+                .env("MITA_UDS_PATH", self.temp.path().join("rpc.sock"))
+                .env("MITA_INSECURE_UDS", "1");
+            c
+        };
+        self.child = Some(cmd.current_dir(self.temp.path()).spawn()?);
+        for _ in 0..100 {
+            if let Some(code) = self.child.as_mut().unwrap().try_wait()? {
+                anyhow::bail!("reference exited {code}");
+            }
+            if !client && link == Link::MieruUdp {
+                if UdpSocket::bind(listen).await.is_err() {
+                    return Ok(());
+                }
+            } else if TcpStream::connect(listen).await.is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        anyhow::bail!("reference did not bind {listen}")
+    }
+}
+
+// Keep the target open until the client has checked the final byte.
+async fn exchange(socks: SocketAddr, sizes: &[usize]) -> Result<Vec<f64>> {
+    let echo = TcpListener::bind(LOCAL).await?;
+    let addr = echo.local_addr()?;
+    let target = async {
+        let (mut socket, _) = echo.accept().await?;
+        socket.set_nodelay(true)?;
+        let (mut r, mut w) = socket.split();
+        tokio::io::copy(&mut r, &mut w).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let client = async {
+        let mut sock = aerion::socks::connect_tcp(socks, &ProxyTarget::Ip(addr))
+            .await
+            .context("SOCKS connect")?;
+        sock.set_nodelay(true)?;
+        let mut samples = Vec::new();
+        for (i, &size) in sizes.iter().enumerate() {
+            let data: Vec<_> = (0..size).map(|n| ((n * 31 + i) % 251) as u8).collect();
+            let mut out = vec![0; size];
+            let start = Instant::now();
+            let (mut r, mut w) = sock.split();
+            tokio::try_join!(w.write_all(&data), r.read_exact(&mut out))
+                .with_context(|| format!("transfer {size}"))?;
+            samples.push(start.elapsed().as_secs_f64() * 1000.);
+            ensure!(out == data, "corruption at size {size}");
+        }
+        Ok::<_, anyhow::Error>(samples)
+    };
+    let (samples, _) = tokio::try_join!(client, target)?;
+    Ok(samples)
+}
+
+async fn datagrams(socks: SocketAddr) -> Result<()> {
+    let echo = UdpSocket::bind(LOCAL).await?;
+    let addr = echo.local_addr()?;
+    let assoc = aerion::socks::udp_associate(socks).await?;
+    assoc.udp.connect(assoc.bind).await?;
+    let mut buffer = vec![0; 65536];
+    for n in [1, 64, 512, 1200, 1401, 4096] {
+        let bytes = vec![n as u8; n];
+        let packet = aerion::uot::encode_socks_udp_packet(&ProxyTarget::Ip(addr), &bytes)?;
+        assoc.udp.send(&packet).await?;
+        let (len, peer) = echo.recv_from(&mut buffer).await?;
+        ensure!(buffer[..len] == bytes, "UDP upload changed at {n}");
+        echo.send_to(&bytes, peer).await?;
+        let len = assoc.udp.recv(&mut buffer).await?;
+        let (source, body) = aerion::uot::parse_socks_udp_packet(&buffer[..len])?;
+        ensure!(
+            source == ProxyTarget::Ip(addr) && body == bytes,
+            "UDP reply changed at {n} from {source:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the official upstream executables pinned in CI"]
+async fn reference_interop() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .try_init();
+    let mut failures = Vec::new();
+    for link in LINKS {
+        for side in [Reference::Server, Reference::Client] {
+            let name = format!("{link:?} upstream={side:?}");
+            eprintln!("BEGIN {name}");
+            let result = timeout(Duration::from_secs(25), async {
+                let f = Fixture::start(link, side).await?;
+                exchange(f.socks, &[1, 64, 512, 1400, 16384, 32768, 65535, 131073])
+                    .await
+                    .context("TCP")?;
+                eprintln!("TCP passed {name}");
+                datagrams(f.socks).await.context("UDP")?;
+                eprintln!("UDP passed {name}");
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("interop timeout")
+            .and_then(|r| r);
+            if let Err(e) = result {
+                eprintln!("FAIL {name}: {e:#}");
+                failures.push(name);
+            }
+        }
+    }
+    ensure!(failures.is_empty(), "failed cases {failures:?}");
+    Ok(())
+}

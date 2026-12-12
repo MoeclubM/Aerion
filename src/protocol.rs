@@ -72,20 +72,17 @@ where
     pub async fn write_auth_preface(&mut self, password: &str) -> Result<()> {
         let hash = password_hash(password);
         let padding_len = self.padding.preface_padding_len()?;
+        // The reference server parses the entire preface from its first
+        // TLS read. Separate writes can produce separate TLS records.
+        let len = u16::try_from(padding_len).context("AnyTLS auth padding too large")?;
+        let mut preface = Vec::with_capacity(34 + padding_len);
+        preface.extend_from_slice(&hash);
+        preface.extend_from_slice(&len.to_be_bytes());
+        preface.resize(34 + padding_len, 0);
         self.inner
-            .write_all(&hash)
+            .write_all(&preface)
             .await
-            .context("write authentication hash")?;
-        self.inner
-            .write_all(&(padding_len as u16).to_be_bytes())
-            .await
-            .context("write authentication padding length")?;
-        if padding_len > 0 {
-            self.inner
-                .write_all(&vec![0u8; padding_len])
-                .await
-                .context("write authentication padding")?;
-        }
+            .context("write AnyTLS authentication preface")?;
         Ok(())
     }
 

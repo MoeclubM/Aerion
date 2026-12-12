@@ -35,6 +35,25 @@ jobs:
           unzip -o /tmp/xray.zip xray -d /tmp
           chmod +x /tmp/xray
           XRAY_BIN=/tmp/xray cargo test --locked --no-default-features --lib xray_split_interop -- --ignored --nocapture
+      - name: Verify AnyTLS and Mieru in both directions
+        shell: bash
+        run: |
+          mkdir -p /tmp/underlay
+          curl -fsSL --retry 3 -o /tmp/anytls.zip https://github.com/anytls/anytls-go/releases/download/v0.0.13/anytls_0.0.13_linux_amd64.zip
+          echo '7e80fc099ea54a71110d256dd60648c47c63c70a3c499eb1f6d7aaa4edb7016f  /tmp/anytls.zip' | sha256sum --check
+          unzip -jo /tmp/anytls.zip -d /tmp/underlay
+          for app in mieru mita; do
+            curl -fsSL --retry 3 -o "/tmp/$app.tar.gz" "https://github.com/enfein/mieru/releases/download/v3.40.0/${app}_3.40.0_linux_amd64.tar.gz"
+          done
+          echo 'f08a4fd67eaa2819a30dda62ad6c2955dfd898563da133040f800b9ad3e2401f  /tmp/mieru.tar.gz' | sha256sum --check
+          echo '635dc431d5847cbd9567ed525ea55cc924949785617c6a5396bdd694917342a7  /tmp/mita.tar.gz' | sha256sum --check
+          for app in mieru mita; do
+            tar -xzf "/tmp/$app.tar.gz" -C /tmp/underlay
+            file=$(find /tmp/underlay -type f -name "$app" -print -quit)
+            if [[ "$file" != "/tmp/underlay/$app" ]]; then cp "$file" "/tmp/underlay/$app"; fi
+          done
+          chmod +x /tmp/underlay/{anytls-client,anytls-server,mieru,mita}
+          UNDERLAY_BIN=/tmp/underlay cargo test --locked --no-default-features --test underlay reference_interop -- --ignored --nocapture
   sudoku-interop:
     if: github.event_name != 'workflow_dispatch' || inputs.performance_base == ''
     name: Official Sudoku interoperability
