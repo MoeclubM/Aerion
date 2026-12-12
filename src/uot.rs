@@ -220,6 +220,22 @@ fn connect_packet_len(packet: &[u8]) -> Result<Option<usize>> {
     Ok(Some(2 + payload_len))
 }
 
+// Decode complete associate packets from a stream without copying payloads
+// or moving the unread tail after each small datagram.
+pub(crate) fn next_associate_packet(
+    pending: &mut bytes::BytesMut,
+) -> Result<Option<(ProxyTarget, bytes::Bytes)>> {
+    let Some(n) = associate_packet_len(pending)? else {
+        return Ok(None);
+    };
+    if pending.len() < n {
+        return Ok(None);
+    }
+    let bytes = pending.split_to(n).freeze();
+    let (source, body) = decode_associate_packet(&bytes)?;
+    Ok(Some((source, bytes.slice(n - body.len()..))))
+}
+
 fn associate_packet_len(packet: &[u8]) -> Result<Option<usize>> {
     if packet.is_empty() {
         return Ok(None);

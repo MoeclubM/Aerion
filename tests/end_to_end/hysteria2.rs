@@ -221,27 +221,35 @@ async fn socks_udp_associate_reaches_udp_target_through_hysteria2_datagrams() ->
     std::fs::write(&cert_path, certified.cert.pem())?;
     std::fs::write(&key_path, certified.signing_key.serialize_pem())?;
 
-    let server_addr = unused_udp_addr()?;
-    let server_task = tokio::spawn(run_hysteria2_server(Hysteria2ServerConfig {
-        listen: server_addr,
-        password: "test-password".to_string(),
-        users: Vec::new(),
-        cert_path,
-        key_path,
-        certificates: Vec::new(),
-        key: None,
-        obfs: None,
-        obfs_password: None,
-        upload_bandwidth: None,
-        udp: true,
-        cc_rx: "0".to_string(),
-        congestion_control: "bbr".to_string(),
-        auth_timeout: std::time::Duration::from_secs(10),
-    }));
+    // Keep the listening socket bound while other QUIC tests run in parallel.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let server_addr = socket.local_addr()?;
+    let server_core = aerion::ProxyCore::from_credentials("test-password", &[]);
+    let server_task = tokio::spawn(aerion::run_hysteria2_server_socket_with_core(
+        socket,
+        Hysteria2ServerConfig {
+            listen: server_addr,
+            password: "test-password".to_string(),
+            users: Vec::new(),
+            cert_path,
+            key_path,
+            certificates: Vec::new(),
+            key: None,
+            obfs: None,
+            obfs_password: None,
+            upload_bandwidth: None,
+            udp: true,
+            cc_rx: "0".to_string(),
+            congestion_control: "bbr".to_string(),
+            auth_timeout: std::time::Duration::from_secs(10),
+        },
+        server_core.clone(),
+    ));
 
     let client_listener = TcpListener::bind("127.0.0.1:0").await?;
     let client_addr = client_listener.local_addr()?;
-    let client_task = tokio::spawn(run_hysteria2_client_listener(
+    let client_core = aerion::ProxyCore::from_credentials("test-password", &[]);
+    let client_task = tokio::spawn(aerion::run_hysteria2_client_listener_with_core(
         client_listener,
         Hysteria2ClientConfig {
             listen: client_addr,
@@ -262,6 +270,7 @@ async fn socks_udp_associate_reaches_udp_target_through_hysteria2_datagrams() ->
             udp: true,
             congestion_control: "bbr".to_string(),
         },
+        Some(client_core.clone()),
     ));
 
     let result = timeout(Duration::from_secs(5), async {
@@ -274,19 +283,34 @@ async fn socks_udp_associate_reaches_udp_target_through_hysteria2_datagrams() ->
         write_socks_udp_associate(&mut control).await?;
         let udp_bind = read_socks_reply_addr(&mut control).await?;
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        udp.send_to(
-            &socks_udp_packet(udp_echo_addr, b"hello hy2 udp")?,
-            udp_bind,
-        )
-        .await?;
-
+        // This association accepts replies only from its negotiated endpoint.
+        udp.connect(udp_bind).await?;
+        let payload = b"hello hy2 udp";
+        let request = socks_udp_packet(udp_echo_addr, payload)?;
+        udp.send(&request).await?;
         let mut response = [0u8; 256];
-        let (read, _) = udp.recv_from(&mut response).await?;
-        let payload = socks_udp_payload(&response[..read])?;
+        let (read, sender) = udp.recv_from(&mut response).await?;
         anyhow::ensure!(
-            payload == b"hello hy2 udp",
-            "Hysteria2 UDP payload mismatch"
+            sender == udp_bind,
+            "unexpected relay {sender}, expected {udp_bind}"
         );
+        let packet = &response[..read];
+        let echoed = socks_udp_payload(packet)
+            .with_context(|| format!("Hysteria2 reply from {sender}: {packet:02x?}"))?;
+        anyhow::ensure!(echoed == payload, "Hysteria2 UDP payload mismatch");
+        assert_eq!(
+            packet,
+            request.as_slice(),
+            "Hysteria2 response source or payload changed"
+        );
+        for core in [&client_core, &server_core] {
+            let usage = &core.snapshot().await[0];
+            assert_eq!(usage.upload_bytes, payload.len() as u64);
+            assert_eq!(usage.download_bytes, payload.len() as u64);
+        }
+        // No subsequent datagram should be needed to revoke an idle association.
+        client_core.cancel_all_sessions();
+        assert_eq!(control.read(&mut [0u8; 1]).await?, 0);
         Ok::<(), anyhow::Error>(())
     })
     .await

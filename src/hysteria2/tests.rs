@@ -13,10 +13,20 @@ fn fragment(packet_id: u16, fragment_id: u8, fragment_count: u8, payload: &[u8])
 
 #[tokio::test]
 async fn dropping_last_client_closes_quic_and_background_tasks() -> Result<()> {
+    check_quic_shutdown(false).await
+}
+
+#[tokio::test]
+async fn server_revocation_closes_idle_quic_connection() -> Result<()> {
+    check_quic_shutdown(true).await
+}
+
+async fn check_quic_shutdown(revoke: bool) -> Result<()> {
     tls::init_crypto();
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
     let addr = socket.local_addr()?;
+    let core = ProxyCore::from_credentials("secret", &[]);
     let server = tokio::spawn(run_hysteria2_server_socket_with_core(
         socket,
         Hysteria2ServerConfig {
@@ -35,7 +45,7 @@ async fn dropping_last_client_closes_quic_and_background_tasks() -> Result<()> {
             congestion_control: "bbr".into(),
             auth_timeout: Duration::from_secs(5),
         },
-        ProxyCore::from_credentials("secret", &[]),
+        core.clone(),
     ));
     let result = async {
         let client = Hysteria2Client::connect(Hysteria2ClientConfig {
@@ -60,6 +70,23 @@ async fn dropping_last_client_closes_quic_and_background_tasks() -> Result<()> {
         .await?;
         let weak = Arc::downgrade(&client.inner);
         let connection = client.inner.connection.clone();
+        if revoke {
+            let first = client.open_udp_session().await?;
+            client
+                .inner
+                .next_udp_session_id
+                .store(first.session_id, Ordering::Relaxed);
+            let second = client.open_udp_session().await?;
+            assert_ne!(first.session_id, second.session_id);
+            first.close().await;
+            second.close().await;
+            core.cancel_all_sessions();
+            let reason = tokio::time::timeout(Duration::from_secs(2), connection.closed()).await?;
+            ensure!(
+                matches!(reason, quinn::ConnectionError::ApplicationClosed(_)),
+                "revocation should close the peer: {reason:?}"
+            );
+        }
         drop(client);
         ensure!(
             weak.upgrade().is_none(),

@@ -617,7 +617,7 @@ async fn handle_udp_associate_counted(
         .open_stream(uot::magic_target(), uot::encode_v2_associate_request()?)
         .await?;
     let udp = Arc::new(udp);
-    let (client_tx, mut client_rx) = mpsc::channel::<SocketAddr>(8);
+    let (client_tx, client_rx) = tokio::sync::watch::channel(None);
 
     let udp_to_stream = {
         let udp = udp.clone();
@@ -631,8 +631,8 @@ async fn handle_udp_associate_counted(
                     .recv_from(&mut buffer)
                     .await
                     .context("receive SOCKS UDP packet")?;
-                let _ = client_tx.try_send(peer);
                 let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                client_tx.send_replace(Some(peer));
                 core_session.record_upload(payload.len()).await?;
                 let packet = uot::encode_associate_packet(&target, payload)?;
                 writer
@@ -649,28 +649,21 @@ async fn handle_udp_associate_counted(
         let core_session = core_session.clone();
         let stream = &mut stream;
         async move {
-            let mut peer = None;
-            loop {
-                tokio::select! {
-                    next_peer = client_rx.recv() => {
-                        if let Some(next_peer) = next_peer {
-                            peer = Some(next_peer);
-                        }
-                    }
-                    payload = stream.read_payload() => {
-                        let Some(payload) = payload? else {
-                            return Ok::<(), anyhow::Error>(());
-                        };
-                        let (source, packet) = uot::decode_associate_packet(&payload)?;
-                        core_session.record_download(packet.len()).await?;
-                        let response = uot::encode_socks_udp_packet(&source, packet)?;
-                        let peer = peer.context("SOCKS UDP peer is not known yet")?;
-                        udp.send_to(&response, peer)
-                            .await
-                            .with_context(|| format!("send SOCKS UDP response to {peer}"))?;
-                    }
+            // CMD_PSH boundaries are independent of UOT packet boundaries.
+            let mut pending = bytes::BytesMut::new();
+            while let Some(frame) = stream.read_payload().await? {
+                pending.extend_from_slice(&frame);
+                while let Some((source, packet)) = uot::next_associate_packet(&mut pending)? {
+                    core_session.record_download(packet.len()).await?;
+                    let response = uot::encode_socks_udp_packet(&source, &packet)?;
+                    let peer = (*client_rx.borrow()).context("SOCKS UDP peer is not known yet")?;
+                    udp.send_to(&response, peer)
+                        .await
+                        .with_context(|| format!("send SOCKS UDP response to {peer}"))?;
                 }
             }
+            ensure!(pending.is_empty(), "truncated AnyTLS UOT response");
+            Ok::<_, anyhow::Error>(())
         }
     };
 

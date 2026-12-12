@@ -38,7 +38,7 @@ where
     );
     let path = session_path(&transport.path, &id);
     let request = request_head(transport, default_host, &path, RequestBody::Download)?;
-    let mut down = timeout(WAIT, async {
+    let down = timeout(WAIT, async {
         let mut io: Stream = Box::new(BufReader::new(dial().await?));
         io.write_all(request.as_bytes()).await?;
         io.flush().await?;
@@ -58,34 +58,11 @@ where
         })
         .await
         .context("XHTTP stream-up timeout")??;
-        let (mut responses, writer) = split(up);
+        let (responses, writer) = split(up);
         let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let upload_closing = closing.clone();
         let task = tokio::spawn(async move {
-            let upload = async {
-                let head = vless_http::read_http_head(&mut responses).await?;
-                ensure!(
-                    vless_http::has_status(&head, "200"),
-                    "XHTTP stream-up rejected"
-                );
-                // The POST response carries no application data. Keep draining
-                // it while the independent GET supplies the actual downlink.
-                tokio::io::copy(&mut responses, &mut tokio::io::sink()).await?;
-                ensure!(
-                    upload_closing.load(std::sync::atomic::Ordering::Acquire),
-                    "XHTTP upload closed before shutdown"
-                );
-                Ok::<_, anyhow::Error>(())
-            };
-            let download = read_chunks(&mut down, tx.clone(), XhttpRole::Server);
-            tokio::pin!(download);
-            let result = tokio::select! {
-                result = &mut download => result,
-                result = upload => match result {
-                    Ok(()) => download.await,
-                    Err(e) => Err(e),
-                },
-            };
+            let result = receive_stream_up(responses, down, tx.clone(), &upload_closing).await;
             if let Err(e) = result {
                 let _ = tx.send(Err(format!("{e:#}"))).await;
             }
@@ -121,6 +98,42 @@ where
         failed,
         closed: false,
     }))
+}
+
+// A server closing its tunnel can drop the POST reader before the GET
+// terminator reaches us. Only GET carries application bytes. Require a valid
+// POST status, then drain GET even when POST closes without TLS close_notify.
+pub(super) async fn receive_stream_up(
+    mut responses: impl AsyncRead + Unpin,
+    down: impl AsyncRead + Unpin,
+    tx: mpsc::Sender<Incoming>,
+    closing: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let upload = async {
+        let head = vless_http::read_http_head(&mut responses).await?;
+        ensure!(
+            vless_http::has_status(&head, "200"),
+            "XHTTP stream-up rejected: {}",
+            head.lines().next().unwrap_or_default()
+        );
+        Ok::<_, anyhow::Error>(tokio::io::copy(&mut responses, &mut tokio::io::sink()).await)
+    };
+    let download = read_chunks(down, tx, XhttpRole::Server);
+    tokio::pin!(download);
+    let post = tokio::select! {
+        biased;
+        result = upload => result?,
+        result = &mut download => return result,
+    };
+    if closing.load(std::sync::atomic::Ordering::Acquire) {
+        return download.await;
+    }
+    // Bound an abandoned GET after unsolicited termination of its companion.
+    // A truncated GET is always an error, even with an accepted POST.
+    timeout(WAIT, download).await.with_context(|| match post {
+        Ok(_) => "XHTTP download timed out after upload EOF".to_owned(),
+        Err(e) => format!("XHTTP download timed out after upload error: {e}"),
+    })?
 }
 
 struct PacketStream {

@@ -423,8 +423,7 @@ impl Hysteria2Client {
             self.udp_enabled(),
             "Hysteria2 server did not enable UDP relay"
         );
-        let session_id = self.next_udp_session_id();
-        let incoming = self.register_udp_session(session_id).await;
+        let (session_id, incoming) = self.register_udp_session().await?;
         Ok(Hysteria2UdpSession {
             client: self.clone(),
             session_id,
@@ -436,22 +435,30 @@ impl Hysteria2Client {
         self.inner.udp_enabled
     }
 
-    fn next_udp_session_id(&self) -> u32 {
+    async fn register_udp_session(&self) -> Result<(u32, mpsc::Receiver<UdpMessage>)> {
+        let mut sessions = self.inner.udp_sessions.lock().await;
+        ensure!(
+            self.inner.connection.close_reason().is_none(),
+            "Hysteria2 connection closed"
+        );
+        ensure!(
+            sessions.len() < u32::MAX as usize,
+            "Hysteria2 UDP session IDs exhausted"
+        );
+        // Zero denotes a closed session. Skip live IDs when the counter wraps.
         loop {
             let id = self
                 .inner
                 .next_udp_session_id
                 .fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
-                return id;
+            if id != 0
+                && let std::collections::hash_map::Entry::Vacant(slot) = sessions.entry(id)
+            {
+                let (tx, rx) = mpsc::channel(128);
+                slot.insert(tx);
+                return Ok((id, rx));
             }
         }
-    }
-
-    async fn register_udp_session(&self, session_id: u32) -> mpsc::Receiver<UdpMessage> {
-        let (tx, rx) = mpsc::channel(128);
-        self.inner.udp_sessions.lock().await.insert(session_id, tx);
-        rx
     }
 
     async fn unregister_udp_session(&self, session_id: u32) {
@@ -735,13 +742,11 @@ async fn handle_hy2_socks_client(
     core: Option<ProxyCore>,
     peer: SocketAddr,
 ) -> Result<()> {
-    let _session = if let Some(core) = core.as_ref() {
-        Some(
-            core.authenticate_from(&shared.config.password, peer)
-                .await?,
-        )
+    let accounting = if let Some(core) = core.as_ref() {
+        core.authenticate_from(&shared.config.password, peer)
+            .await?
     } else {
-        None
+        CoreSession::disabled()
     };
     match socks::read_request(&mut local).await? {
         socks::SocksRequest::Connect(target) => {
@@ -764,7 +769,7 @@ async fn handle_hy2_socks_client(
             };
             socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
             tracing::info!("Hysteria2 proxying {}", target_name(&target));
-            relay_hy2_tcp(local, stream, session).await
+            relay_hy2_tcp(local, stream, session, accounting).await
         }
         socks::SocksRequest::UdpAssociate => {
             let session = match shared.get_or_connect().await {
@@ -776,7 +781,7 @@ async fn handle_hy2_socks_client(
                     return Err(error);
                 }
             };
-            handle_hy2_udp_associate(local, session).await
+            handle_hy2_udp_associate(local, session, accounting).await
         }
     }
 }
@@ -785,6 +790,7 @@ async fn relay_hy2_tcp(
     local: TcpStream,
     stream: Hysteria2TcpStream,
     session: Hysteria2Client,
+    accounting: CoreSession,
 ) -> Result<()> {
     let (mut local_reader, mut local_writer) = local.into_split();
     let Hysteria2TcpStream {
@@ -800,6 +806,7 @@ async fn relay_hy2_tcp(
             if read == 0 {
                 return Ok::<(), anyhow::Error>(());
             }
+            accounting.record_upload(read).await?;
             session.wait_upload(read).await;
             send.write_all(&buffer[..read])
                 .await
@@ -819,6 +826,7 @@ async fn relay_hy2_tcp(
             if read == 0 {
                 return Ok::<(), anyhow::Error>(());
             }
+            accounting.record_download(read).await?;
             local_writer
                 .write_all(&buffer[..read])
                 .await
@@ -826,6 +834,7 @@ async fn relay_hy2_tcp(
         }
     };
     let result = tokio::select! {
+        _ = accounting.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
         result = uplink => result,
         result = downlink => result,
     };
@@ -834,7 +843,11 @@ async fn relay_hy2_tcp(
     result
 }
 
-async fn handle_hy2_udp_associate(mut control: TcpStream, session: Hysteria2Client) -> Result<()> {
+async fn handle_hy2_udp_associate(
+    mut control: TcpStream,
+    session: Hysteria2Client,
+    accounting: CoreSession,
+) -> Result<()> {
     if !session.udp_enabled() {
         socks::write_reply(&mut control, 0x07).await?;
         bail!("Hysteria2 server did not enable UDP relay");
@@ -846,13 +859,17 @@ async fn handle_hy2_udp_associate(mut control: TcpStream, session: Hysteria2Clie
     let udp = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
         .await
         .with_context(|| format!("bind Hysteria2 SOCKS UDP associate socket on {bind_ip}:0"))?;
-    socks::write_reply_with_bind(&mut control, 0x00, udp.local_addr()?).await?;
-    let session_id = session.next_udp_session_id();
-    let mut incoming = session.register_udp_session(session_id).await;
+    let udp_addr = udp.local_addr()?;
+    let (session_id, mut incoming) = session.register_udp_session().await?;
+    if let Err(error) = socks::write_reply_with_bind(&mut control, 0x00, udp_addr).await {
+        session.unregister_udp_session(session_id).await;
+        return Err(error);
+    }
     let udp = Arc::new(udp);
-    let (client_tx, mut client_rx) = mpsc::channel::<SocketAddr>(8);
+    let (client_tx, client_rx) = tokio::sync::watch::channel(None);
 
     let udp_to_hy2 = {
+        let accounting = accounting.clone();
         let udp = udp.clone();
         let session = session.clone();
         async move {
@@ -862,8 +879,9 @@ async fn handle_hy2_udp_associate(mut control: TcpStream, session: Hysteria2Clie
                     .recv_from(&mut buffer)
                     .await
                     .context("receive SOCKS UDP packet")?;
-                let _ = client_tx.try_send(peer);
                 let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                client_tx.send_replace(Some(peer));
+                accounting.record_upload(payload.len()).await?;
                 session.send_udp(session_id, &target, payload).await?;
             }
         }
@@ -871,20 +889,20 @@ async fn handle_hy2_udp_associate(mut control: TcpStream, session: Hysteria2Clie
 
     let hy2_to_udp = {
         let udp = udp.clone();
+        let accounting = accounting.clone();
         async move {
-            let mut peer = None;
-            loop {
-                tokio::select! {
-                    next_peer = client_rx.recv() => if let Some(next_peer) = next_peer { peer = Some(next_peer); },
-                    message = incoming.recv() => {
-                        let Some(message) = message else { return Ok::<(), anyhow::Error>(()); };
-                        let source = parse_host_port(&message.address)?;
-                        let response = uot::encode_socks_udp_packet(&source, &message.payload)?;
-                        let peer = peer.context("SOCKS UDP peer is not known yet")?;
-                        udp.send_to(&response, peer).await.with_context(|| format!("send SOCKS UDP response to {peer}"))?;
-                    }
-                }
+            // Consult the latest endpoint after receiving a response. A
+            // second notification queue could lag behind the first reply.
+            while let Some(message) = incoming.recv().await {
+                let source = parse_host_port(&message.address)?;
+                accounting.record_download(message.payload.len()).await?;
+                let response = crate::uot::encode_socks_udp_packet(&source, &message.payload)?;
+                let peer = (*client_rx.borrow()).context("SOCKS UDP peer is not known yet")?;
+                udp.send_to(&response, peer)
+                    .await
+                    .with_context(|| format!("send SOCKS UDP response to {peer}"))?;
             }
+            Ok::<_, anyhow::Error>(())
         }
     };
 
@@ -901,7 +919,12 @@ async fn handle_hy2_udp_associate(mut control: TcpStream, session: Hysteria2Clie
         }
     };
 
-    let result = tokio::select! { result = udp_to_hy2 => result, result = hy2_to_udp => result, result = control_closed => result };
+    let result = tokio::select! {
+        _ = accounting.cancelled() => Err(anyhow::anyhow!("core session cancelled")),
+        result = udp_to_hy2 => result,
+        result = hy2_to_udp => result,
+        result = control_closed => result,
+    };
     session.unregister_udp_session(session_id).await;
     result
 }
@@ -933,7 +956,14 @@ async fn handle_hy2_connection(
         ));
     }
     loop {
-        let (send, recv) = match connection.accept_bi().await {
+        let accepted = tokio::select! {
+            _ = session.cancelled() => {
+                connection.close(VarInt::from_u32(0),b"session cancelled");
+                return Ok(());
+            }
+            stream = connection.accept_bi() => stream,
+        };
+        let (send, recv) = match accepted {
             Ok(stream) => stream,
             Err(quinn::ConnectionError::ApplicationClosed(_))
             | Err(quinn::ConnectionError::LocallyClosed)
@@ -1238,7 +1268,7 @@ async fn relay_server_udp_responses(
         for message in encode_udp_messages(
             session_id,
             next_udp_packet_id(),
-            source.to_string(),
+            crate::protocol::canonicalize_socket_addr(source).to_string(),
             &buffer[..read],
             connection.max_datagram_size(),
         )? {

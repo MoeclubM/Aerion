@@ -93,3 +93,23 @@ fn reassembles_stream_packets_from_pending_buffer() {
     assert_eq!(payload, b"hello");
     assert!(pending.is_empty());
 }
+
+#[test]
+fn anytls_uot_associate_spans_and_shares_frames() -> anyhow::Result<()> {
+    let target = ProxyTarget::Domain("example.test".into(), 443);
+    let data = vec![0x57; u16::MAX as usize];
+    let wire = encode_associate_packet(&target, &data)?;
+    let mut buf = bytes::BytesMut::new();
+    buf.extend_from_slice(&wire[..65535]);
+    assert!(next_associate_packet(&mut buf)?.is_none());
+    buf.extend_from_slice(&wire[65535..]);
+    buf.extend_from_slice(&encode_associate_packet(&target, b"second")?);
+    let (first, body) = next_associate_packet(&mut buf)?.unwrap();
+    assert_eq!(first, target);
+    assert_eq!(body.as_ref(), data.as_slice());
+    let (second, body) = next_associate_packet(&mut buf)?.unwrap();
+    assert_eq!(second, target);
+    assert_eq!(body.as_ref(), b"second");
+    assert!(buf.is_empty());
+    Ok(())
+}

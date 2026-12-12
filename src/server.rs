@@ -27,7 +27,10 @@ use tokio::time::{Duration, interval};
 const MAX_PENDING_UOT: usize = 256;
 const MAX_SESSION_STREAMS: usize = 1024;
 const MAX_PENDING_DIALS: usize = 32;
-const MAX_UOT_BUFFER: usize = 64 * 1024;
+// One incomplete UOT packet (255-byte FQDN plus length fields and payload)
+// can be followed by a full AnyTLS frame containing several more packets.
+const MAX_UOT_BUFFER: usize =
+    1 + 1 + 255 + 2 + 2 + u16::MAX as usize + crate::protocol::MAX_FRAME_PAYLOAD_LEN;
 
 struct StreamControl {
     sender: mpsc::Sender<Vec<u8>>,

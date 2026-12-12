@@ -6,11 +6,13 @@
 
 | 路径 | 已确认的行为与修正 | 验证范围 |
 | --- | --- | --- |
-| XHTTP | `vless_transport.rs` 原先直接拒绝分离上传。`vless_xhttp/sessions.rs` 按监听器关联 GET 和 POST，处理先到上传、重复序号、乱序、超时和断连。`upload.rs` 限制并发并复用空响应连接，不重放结果不确定的 POST | VLESS 与 Xray v26.11.9 在明文回环 TCP 上双向测试两种分离模式，每组校验 320,017 字节。Aerion 自身另测 TLS 和 VMess / Trojan |
+| XHTTP | `vless_transport.rs` 原先直接拒绝分离上传。`vless_xhttp/sessions.rs` 按监听器关联 GET 和 POST，处理先到上传、重复序号、乱序、超时和断连。`upload.rs` 限制并发并复用空响应连接，不重放结果不确定的 POST。`stream-up` 的 POST 返回 200 后先断开时，继续接收 GET 尾部并校验终止块 | VLESS 与 Xray v26.11.9 在明文回环 TCP 上双向测试两种分离模式，每组校验 320,017 字节。Aerion 自身另测 TLS 和 VMess / Trojan |
 | HTTP/2 与 gRPC | `vless_h2.rs` 过去将接收任务失败仅写入日志，读取方看到 EOF。现在读取方收到 HTTP 错误、非零 gRPC 状态及截断帧错误。发送使用 h2 流量控制，去掉额外的写管道和 gRPC 载荷复制 | 并发流、超过初始窗口的双向传输、错误尾部和不完整帧 |
 | WebSocket | `vless_websocket.rs` 原先忽略 Ping，首次发送复制整帧。现在复用发送缓冲，序列化 Pong 与数据，校验掩码方向、控制帧和连续分片 | 小缓冲背压、分片之间插入 Ping、双向掩码及错误帧 |
 | VLESS / VMess UDP | `vless.rs` 原先每次上传后等待一个响应。`vmess.rs` 旧接收任务在 EOF 时仅退出内层异步块。现在共享 `udp_tunnel.rs`，按 SOCKS 端点与目标隔离收发任务，每个关联最多 64 条隧道，每条排队 16 包，空闲 120 秒回收。队列满时仅丢弃受影响的数据报 | 无回应目的地、同一目标多回包、用户撤销、UDP 记账及 SOCKS 端到端 |
 | Trojan UDP | `trojan.rs` 原先用地址变更与分帧读取竞争，地址更新会取消半帧。现在读取完成后取最新地址，并在用户撤销时结束两侧任务 | 1 字节缓冲中途连续更新地址，校验完整回包 |
+| Hysteria2 / TUIC | `hysteria2.rs` 与 `tuic.rs` 原先把客户端认证结果保存在 `_session`，转发没有使用。现按 TCP 和 UDP 的有效载荷记账，空闲连接响应撤销。登记 UDP 关联时跳过仍在使用的 ID，TUIC 单向流共享用户表 | HY2 和 TUIC 两端流量、空闲撤销、活跃 ID 冲突，TUIC 的 `native` 分片和 `quic` 单向流都通过真实 QUIC 回环验证 |
+| AnyTLS UDP | `client.rs` 原先逐帧解包，现在按 UOT 声明长度从连续字节提取完整数据报，未完成的数据留到下一帧，截断时报错。HY2、TUIC 与 AnyTLS 都在发出上行之前更新 SOCKS 回包端点 | 65,535 字节 UOT 负载跨帧，尾部与下一包共用一帧 |
 
 [WebSocket 对照基准](https://github.com/MoeclubM/Aerion/actions/runs/48981195286) 在同一 Linux runner 上比较 `0758ab2` 与 `7b8335e`，交替运行六轮 release 内存管道基准。16、32、64 KiB 帧在 8 KiB 管道下的中位数提高 6.7% 至 7.6%，在 64 KiB 管道下提高 17.2% 至 28.2%。512 字节管道的变化为 −1.9% 至 +0.5%。这组数字只测 WebSocket 写入路径，不能外推公网吞吐量。
 

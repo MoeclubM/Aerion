@@ -204,3 +204,38 @@ async fn rejects_truncation_ambiguous_framing_and_wrong_mode() -> Result<()> {
     assert!(client(io, &split_cfg, "test").await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_up_post_eof_preserves_get_tail_and_framing_errors() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    let closing = AtomicBool::new(false);
+    let ok = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..];
+    let (down, mut peer) = tokio::io::duplex(128);
+    let (tx, mut rx) = mpsc::channel(1);
+    let receive = upload::receive_stream_up(ok, down, tx, &closing);
+    tokio::pin!(receive);
+    // The entire POST (including EOF) is available, but GET is still empty.
+    tokio::select! {
+        biased;
+        early=&mut receive => panic!("POST cancelled GET: {early:?}"),
+        _=std::future::ready(())=>{}
+    }
+    peer.write_all(b"4\r\ntail\r\n0\r\n\r\n").await?;
+    receive.await?;
+    assert_eq!(rx.recv().await.unwrap().unwrap().bytes, b"tail");
+    let (tx, _rx) = mpsc::channel(1);
+    let rejected = upload::receive_stream_up(
+        &b"HTTP/1.1 403 Forbidden\r\n\r\n"[..],
+        &b"0\r\n\r\n"[..],
+        tx.clone(),
+        &closing,
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected.to_string().contains("403"));
+    let truncated = upload::receive_stream_up(ok, &b"4\r\nta"[..], tx, &closing)
+        .await
+        .unwrap_err();
+    assert!(truncated.to_string().contains("read XHTTP body"));
+    Ok(())
+}

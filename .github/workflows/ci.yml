@@ -95,6 +95,16 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Repeat split transport and QUIC loopback regressions
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        shell: bash
+        run: |
+          # Every invocation must pass, including the first.
+          for iteration in {1..10}; do
+            echo "Loopback regression pass $iteration"
+            cargo test --locked --test end_to_end -- split_upload_transports hysteria2::socks_udp_associate_reaches_udp_target_through_hysteria2_datagrams
+          done
+
       - name: VMess cipher cache benchmark
         if: runner.os == 'Linux'
         run: cargo test --locked --release --no-default-features cipher_cache_microbenchmark -- --ignored --nocapture
