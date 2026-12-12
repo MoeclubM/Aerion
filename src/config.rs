@@ -118,6 +118,8 @@ pub struct ClientFileConfig {
     pub client_fingerprint: Option<UtlsFingerprint>,
     #[serde(default)]
     pub network: Option<String>,
+    #[serde(default, alias = "xhttp-mode", alias = "xhttpMode")]
+    pub xhttp_mode: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
@@ -226,6 +228,8 @@ pub struct ServerFileConfig {
     pub flow: String,
     #[serde(default)]
     pub network: Option<String>,
+    #[serde(default, alias = "xhttp-mode", alias = "xhttpMode")]
+    pub xhttp_mode: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]

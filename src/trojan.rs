@@ -132,7 +132,7 @@ pub async fn run_trojan_server_with_core(
         early_data: false,
         ech: config.ech.clone(),
     })?;
-    let transport = config.transport.clone();
+    let transport = vless_transport::ServerTransport::new(config.transport.clone());
     let fallback = config.fallback;
     tracing::info!("Trojan server listening on {}", listener.local_addr()?);
     loop {
@@ -290,6 +290,26 @@ async fn forward_udp_responses<R: AsyncRead + Unpin>(
 }
 
 async fn connect_trojan_server(config: &TrojanClientConfig) -> Result<TrojanTransport> {
+    if config.transport.split_http() {
+        let shared = Arc::new(config.clone());
+        return vless_transport::connect_split_transport(
+            &config.transport,
+            &config.server_host,
+            move || {
+                let config = shared.clone();
+                async move { dial_trojan(&config).await }
+            },
+        )
+        .await;
+    }
+    let stream = dial_trojan(config).await?;
+    if config.transport.kind == vless_transport::VlessTransportKind::Tcp {
+        return Ok(stream);
+    }
+    vless_transport::apply_client_transport(stream, &config.transport, &config.server_host).await
+}
+
+async fn dial_trojan(config: &TrojanClientConfig) -> Result<TrojanTransport> {
     let tcp =
         socket_protect::connect_tcp_host_port(config.server_host.as_str(), config.server_port)
             .await
@@ -320,7 +340,7 @@ async fn connect_trojan_server(config: &TrojanClientConfig) -> Result<TrojanTran
         .connect(server_name, tcp)
         .await
         .context("TLS connect to Trojan server")?;
-    vless_transport::apply_client_transport(stream, &config.transport, &config.server_host).await
+    Ok(Box::new(stream))
 }
 
 async fn handle_trojan_client(
@@ -328,14 +348,15 @@ async fn handle_trojan_client(
     acceptor: ServerTlsAcceptor,
     core: ProxyCore,
     peer: SocketAddr,
-    transport: VlessTransportConfig,
+    transport: vless_transport::ServerTransport,
     fallback: SocketAddr,
 ) -> Result<()> {
     let stream = acceptor.accept(stream).await.context("accept Trojan TLS")?;
-    vless_transport::serve_server_transport(stream, &transport, |stream| {
-        handle_trojan_stream(stream, core.clone(), peer, fallback)
-    })
-    .await
+    transport
+        .serve(stream, |stream| {
+            handle_trojan_stream(stream, core.clone(), peer, fallback)
+        })
+        .await
 }
 
 async fn handle_trojan_stream(

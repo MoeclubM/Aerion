@@ -231,7 +231,7 @@ pub async fn run_vmess_server_with_core(config: VmessServerConfig, core: ProxyCo
     } else {
         None
     };
-    let transport = config.transport.clone();
+    let transport = vless_transport::ServerTransport::new(config.transport.clone());
     let replay = Arc::new(VmessReplayFilter::new());
     tracing::info!("VMess server listening on {}", listener.local_addr()?);
     loop {
@@ -246,10 +246,17 @@ pub async fn run_vmess_server_with_core(config: VmessServerConfig, core: ProxyCo
         tokio::spawn(async move {
             let result = async {
                 let stream = accept_vmess_transport(stream, acceptor).await?;
-                vless_transport::serve_server_transport(stream, &transport, |stream| {
-                    handle_vmess_client(stream, users.clone(), core.clone(), peer, replay.clone())
-                })
-                .await
+                transport
+                    .serve(stream, |stream| {
+                        handle_vmess_client(
+                            stream,
+                            users.clone(),
+                            core.clone(),
+                            peer,
+                            replay.clone(),
+                        )
+                    })
+                    .await
             }
             .await;
             if let Err(error) = result {
@@ -313,6 +320,26 @@ async fn handle_vmess_socks(
 }
 
 async fn connect_vmess_transport(config: &VmessClientConfig) -> Result<VmessTransport> {
+    if config.transport.split_http() {
+        let shared = Arc::new(config.clone());
+        return vless_transport::connect_split_transport(
+            &config.transport,
+            &config.server_host,
+            move || {
+                let config = shared.clone();
+                async move { dial_vmess(&config).await }
+            },
+        )
+        .await;
+    }
+    let stream = dial_vmess(config).await?;
+    if config.transport.kind == vless_transport::VlessTransportKind::Tcp {
+        return Ok(stream);
+    }
+    vless_transport::apply_client_transport(stream, &config.transport, &config.server_host).await
+}
+
+async fn dial_vmess(config: &VmessClientConfig) -> Result<VmessTransport> {
     let tcp =
         socket_protect::connect_tcp_host_port(config.server_host.as_str(), config.server_port)
             .await
@@ -323,12 +350,7 @@ async fn connect_vmess_transport(config: &VmessClientConfig) -> Result<VmessTran
                 )
             })?;
     if !config.tls {
-        return vless_transport::apply_client_transport(
-            tcp,
-            &config.transport,
-            &config.server_host,
-        )
-        .await;
+        return Ok(Box::new(tcp));
     }
     let mut client_config = Arc::unwrap_or_clone(
         tls::client_config_with_fingerprint_and_custom_root_material_options(
@@ -356,7 +378,7 @@ async fn connect_vmess_transport(config: &VmessClientConfig) -> Result<VmessTran
         .connect(server_name, tcp)
         .await
         .context("TLS connect to VMess server")?;
-    vless_transport::apply_client_transport(stream, &config.transport, &config.server_host).await
+    Ok(Box::new(stream))
 }
 
 async fn accept_vmess_transport(

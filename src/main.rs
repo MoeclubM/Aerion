@@ -16,7 +16,7 @@ use aerion::tuic::{TuicClientConfig, TuicServerConfig, parse_tuic_user};
 use aerion::tun::{
     DEFAULT_TUN_MTU, TunCancellationToken, TunConfig, TunDnsStrategy, TunVerbosity, run_tun,
 };
-use aerion::vless_transport::VlessTransportConfig;
+use aerion::vless_transport::{VlessTransportConfig, VlessTransportKind, normalize_xhttp_mode};
 use aerion::{
     ClientConfig, MihomoClientConfig, RealityClientConfig, RealityServerConfig, RouteClientConfig,
     RouteDecision, RouteProxyConfig, RouteTable, ServerConfig, ShadowsocksClientConfig,
@@ -1100,6 +1100,7 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
             client_fingerprint: client.client_fingerprint,
             transport: native_vless_transport(
                 client.network.as_deref(),
+                client.xhttp_mode,
                 client.path,
                 client.host,
                 client.headers,
@@ -1140,6 +1141,7 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
             reality,
             transport: native_vless_transport(
                 client.network.as_deref(),
+                client.xhttp_mode,
                 client.path,
                 client.host,
                 client.headers,
@@ -1166,6 +1168,7 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
             client_fingerprint: client.client_fingerprint,
             transport: native_vless_transport(
                 client.network.as_deref(),
+                client.xhttp_mode,
                 client.path,
                 client.host,
                 client.headers,
@@ -1308,6 +1311,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
             key: server.key_pem,
             transport: native_vless_transport(
                 server.network.as_deref(),
+                server.xhttp_mode,
                 server.path,
                 server.host,
                 server.headers,
@@ -1327,6 +1331,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
         };
         let transport = native_vless_transport(
             server.network.as_deref(),
+            server.xhttp_mode,
             server.path,
             server.host,
             server.headers,
@@ -1396,6 +1401,7 @@ async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAd
             key,
             transport: native_vless_transport(
                 server.network.as_deref(),
+                server.xhttp_mode,
                 server.path,
                 server.host,
                 server.headers,
@@ -1837,16 +1843,25 @@ fn native_user_id(user_id: Option<String>, username: &str, label: &str) -> Resul
 
 fn native_vless_transport(
     network: Option<&str>,
+    mode: Option<String>,
     path: Option<String>,
     host: Option<String>,
     headers: BTreeMap<String, String>,
 ) -> Result<VlessTransportConfig> {
-    VlessTransportConfig::from_network(
+    let mut transport = VlessTransportConfig::from_network(
         network.unwrap_or("tcp"),
         path,
         host,
         headers.into_iter().collect(),
-    )
+    )?;
+    if mode.is_some() {
+        ensure!(
+            transport.kind == VlessTransportKind::Xhttp,
+            "xhttp_mode requires network = xhttp or splithttp"
+        );
+        transport.mode = normalize_xhttp_mode(mode)?;
+    }
+    Ok(transport)
 }
 
 fn ensure_supported_protocol(protocol: &str) -> Result<()> {

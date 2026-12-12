@@ -183,7 +183,7 @@ pub async fn run_vless_server_with_core(config: VlessServerConfig, core: ProxyCo
         })
         .transpose()?;
     let flow = config.flow.clone();
-    let transport = config.transport.clone();
+    let transport = vless_transport::ServerTransport::new(config.transport.clone());
     tracing::info!("VLESS server listening on {}", listener.local_addr()?);
     loop {
         let (stream, peer) = crate::listener::accept_tcp(&listener)
@@ -478,6 +478,30 @@ async fn connect_vless_server(
     config: &VlessClientConfig,
     vision: Option<Arc<VisionControl>>,
 ) -> Result<BoxedVlessStream> {
+    if config.transport.split_http() {
+        ensure!(vision.is_none(), "Vision requires raw TCP");
+        let shared = Arc::new(config.clone());
+        return vless_transport::connect_split_transport(
+            &config.transport,
+            &config.server_host,
+            move || {
+                let config = shared.clone();
+                async move { dial_vless(&config, None).await }
+            },
+        )
+        .await;
+    }
+    let stream = dial_vless(config, vision).await?;
+    if config.transport.kind == vless_transport::VlessTransportKind::Tcp {
+        return Ok(stream);
+    }
+    vless_transport::apply_client_transport(stream, &config.transport, &config.server_host).await
+}
+
+async fn dial_vless(
+    config: &VlessClientConfig,
+    vision: Option<Arc<VisionControl>>,
+) -> Result<BoxedVlessStream> {
     let tcp =
         socket_protect::connect_tcp_host_port(config.server_host.as_str(), config.server_port)
             .await
@@ -497,20 +521,10 @@ async fn connect_vless_server(
             reality_tls_client::connect(tcp, reality, &config.sni, fingerprint, alpn, vision)
                 .await
                 .context("REALITY connect to VLESS server")?;
-        return vless_transport::apply_client_transport(
-            stream,
-            &config.transport,
-            &config.server_host,
-        )
-        .await;
+        return Ok(Box::new(stream));
     }
     if !config.tls {
-        return vless_transport::apply_client_transport(
-            tcp,
-            &config.transport,
-            &config.server_host,
-        )
-        .await;
+        return Ok(Box::new(tcp));
     }
     let mut client_config = Arc::unwrap_or_clone(
         tls::client_config_with_fingerprint_and_custom_root_material_options(
@@ -540,7 +554,7 @@ async fn connect_vless_server(
         .connect(server_name, tcp)
         .await
         .context("TLS connect to VLESS server")?;
-    vless_transport::apply_client_transport(stream, &config.transport, &config.server_host).await
+    Ok(Box::new(stream))
 }
 
 async fn accept_reality_tls(
@@ -583,7 +597,7 @@ async fn handle_vless_client(
     reality: Option<RealityServerState>,
     core: ProxyCore,
     allowed_flow: String,
-    transport: VlessTransportConfig,
+    transport: vless_transport::ServerTransport,
     peer: SocketAddr,
 ) -> Result<()> {
     let vision = is_vision_flow(&allowed_flow).then(|| Arc::new(VisionControl::default()));
@@ -613,16 +627,17 @@ async fn handle_vless_client(
     } else {
         Box::new(stream)
     };
-    vless_transport::serve_server_transport(stream, &transport, |stream| {
-        handle_vless_stream(
-            stream,
-            core.clone(),
-            allowed_flow.clone(),
-            peer,
-            vision.clone(),
-        )
-    })
-    .await
+    transport
+        .serve(stream, |stream| {
+            handle_vless_stream(
+                stream,
+                core.clone(),
+                allowed_flow.clone(),
+                peer,
+                vision.clone(),
+            )
+        })
+        .await
 }
 
 async fn handle_vless_stream(

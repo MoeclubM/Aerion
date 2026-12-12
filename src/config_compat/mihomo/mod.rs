@@ -1671,7 +1671,7 @@ fn ensure_vless_alpn(
         let values = alpn_values(alpn);
         ensure!(
             values.is_empty() || (values.len() == 1 && values[0].eq_ignore_ascii_case("http/1.1")),
-            "mihomo VLESS proxy {name} sets ALPN {:?}; XHTTP stream-one transport requires http/1.1",
+            "mihomo VLESS proxy {name} sets ALPN {:?}; XHTTP transport requires http/1.1",
             values
         );
         return Ok(());

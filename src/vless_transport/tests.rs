@@ -63,15 +63,14 @@ fn xhttp_accepts_auto_as_stream_one() -> Result<()> {
 }
 
 #[test]
-fn xhttp_rejects_split_modes_until_wired() {
-    let error = VlessTransportConfig::xhttp(
-        Some("/x".to_string()),
-        None,
-        vec![],
-        Some("packet-up".to_string()),
-    )
-    .expect_err("packet-up is not stream-one");
-    assert!(error.to_string().contains("stream-one"));
+fn xhttp_requires_explicit_split_mode_and_rejects_unknown_modes() -> Result<()> {
+    for mode in ["stream-up", "packet-up"] {
+        let transport = VlessTransportConfig::xhttp(None, None, vec![], Some(mode.into()))?;
+        assert!(transport.split_http());
+        assert_eq!(transport.mode, mode);
+    }
+    assert!(normalize_xhttp_mode(Some("broken".into())).is_err());
+    Ok(())
 }
 
 #[test]

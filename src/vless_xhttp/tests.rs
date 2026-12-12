@@ -67,3 +67,140 @@ async fn dropping_idle_transport_releases_the_underlying_stream() -> Result<()> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn split_modes_across_tcp_connections() -> Result<()> {
+    use crate::vless_transport::{BoxedTransportStream, ServerTransport};
+    use tokio::net::{TcpListener, TcpStream};
+    for mode in ["stream-up", "packet-up"] {
+        let config = VlessTransportConfig::xhttp(
+            Some("/a/?key=value".into()),
+            Some("example.org".into()),
+            vec![],
+            Some(mode.into()),
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let transport = ServerTransport::new(config.clone());
+        let server = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            loop {
+                let (io, _) = listener.accept().await.unwrap();
+                let tp = transport.clone();
+                tasks.spawn(async move {
+                    tp.serve(io, |mut stream| async move {
+                        let mut buffer = vec![0; 8192];
+                        loop {
+                            let n = stream.read(&mut buffer).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            stream.write_all(&buffer[..n]).await?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                });
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let stream = connect(&config, "example.org", move || async move {
+                Ok(Box::new(TcpStream::connect(addr).await?) as BoxedTransportStream)
+            })
+            .await?;
+            let (mut rx, mut tx) = split(stream);
+            let data = (0..1_100_007).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+            let mut received = vec![0; data.len()];
+            tokio::try_join!(
+                async {
+                    tx.write_all(&data).await?;
+                    tx.flush().await
+                },
+                rx.read_exact(&mut received)
+            )?;
+            assert_eq!(received, data);
+            tx.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        server.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn packet_posts_before_get_are_reordered_and_isolated() -> Result<()> {
+    use std::time::Duration;
+    let sessions = Sessions::default();
+    let config = VlessTransportConfig::xhttp(
+        Some("/path?foo=1".into()),
+        None,
+        vec![],
+        Some("packet-up".into()),
+    )?;
+    for (seq, byte, valid) in [
+        (1, "b", true),
+        (1, "x", false),
+        (30, "z", false),
+        (0, "a", true),
+    ] {
+        let (mut peer, io) = tokio::io::duplex(1024);
+        let head = format!(
+            "POST /path/session/{seq}?foo=1 HTTP/1.1\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{byte}"
+        );
+        peer.write_all(head.as_bytes()).await?;
+        let result = sessions
+            .serve(Box::new(io), &config, |_| async {
+                panic!("POST must not dispatch")
+            })
+            .await;
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            assert!(vless_http::has_status(
+                &vless_http::read_http_head(&mut peer).await?,
+                "200"
+            ));
+        }
+    }
+    let (mut peer, io) = tokio::io::duplex(1024);
+    peer.write_all(b"GET /path/session?foo=1 HTTP/1.1\r\nHost: host\r\n\r\n")
+        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        sessions.serve(Box::new(io), &config, |mut stream| async move {
+            let mut bytes = [0; 2];
+            stream.read_exact(&mut bytes).await?;
+            assert_eq!(&bytes, b"ab");
+            stream.write_all(b"reply").await?;
+            stream.shutdown().await?;
+            Ok(())
+        }),
+    )
+    .await??;
+    ensure_response(&vless_http::read_http_head(&mut peer).await?)?;
+    assert_eq!(read_chunk(&mut peer).await?.unwrap(), b"reply");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_truncation_ambiguous_framing_and_wrong_mode() -> Result<()> {
+    for bytes in ["", "0\r\n", "1\r\na\r", "-1\r\n", "1\r\naXX"] {
+        assert!(read_chunk(&mut bytes.as_bytes()).await.is_err());
+    }
+    let cfg = VlessTransportConfig::xhttp(Some("/x?k=v".into()), None, vec![], None)?;
+    let good = "POST /x/?k=v HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    ensure_request(good, &cfg)?;
+    assert!(ensure_request(&good.replace("/x/", "/x/session"), &cfg).is_err());
+    assert!(
+        ensure_request(
+            &good.replace("chunked", "chunked\r\nContent-Length: 1"),
+            &cfg
+        )
+        .is_err()
+    );
+    assert!(ensure_response("HTTP/1.1 2000\r\nTransfer-Encoding: chunked\r\n\r\n").is_err());
+    let split_cfg = VlessTransportConfig::xhttp(None, None, vec![], Some("stream-up".into()))?;
+    let (io, _) = tokio::io::duplex(1024);
+    assert!(client(io, &split_cfg, "test").await.is_err());
+    Ok(())
+}

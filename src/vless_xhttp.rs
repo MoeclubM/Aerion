@@ -1,10 +1,15 @@
+mod sessions;
+mod upload;
+pub(crate) use sessions::Sessions;
+pub(crate) use upload::connect;
+
 use crate::vless_http;
 use crate::vless_transport::VlessTransportConfig;
 use anyhow::{Context, Result, ensure};
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll, ready};
 use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf, split,
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, WriteHalf, split,
 };
 use tokio::sync::mpsc;
 
@@ -52,7 +57,14 @@ pub async fn client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    write_request_head(&mut stream, transport, default_host).await?;
+    ensure!(
+        transport.mode == "stream-one",
+        "split XHTTP requires a connection factory"
+    );
+    let path = session_path(&transport.path, "");
+    let head = request_head(transport, default_host, &path, RequestBody::Stream)?;
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
     Ok(XhttpStream::new(stream, XhttpRole::Client, true))
 }
 
@@ -60,6 +72,10 @@ pub async fn server<S>(mut stream: S, transport: &VlessTransportConfig) -> Resul
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    ensure!(
+        transport.mode == "stream-one",
+        "split XHTTP requires a listener session table"
+    );
     let request = vless_http::read_http_head(&mut stream).await?;
     ensure_request(&request, transport)?;
     Ok(XhttpStream::new(stream, XhttpRole::Server, false))
@@ -71,12 +87,22 @@ where
 {
     fn new(stream: S, role: XhttpRole, response_head_sent: bool) -> Self {
         let (reader, writer) = split(stream);
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = mpsc::channel(8);
         let read_task = tokio::spawn(async move {
             if let Err(error) = read_chunks(reader, tx.clone(), role).await {
                 let _ = tx.send(Err(format!("{error:?}"))).await;
             }
         });
+        Self::from_parts(writer, role, response_head_sent, rx, read_task)
+    }
+
+    fn from_parts(
+        writer: WriteHalf<S>,
+        role: XhttpRole,
+        response_head_sent: bool,
+        rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+        read_task: tokio::task::JoinHandle<()>,
+    ) -> Self {
         Self {
             reader: rx,
             current: Vec::new(),
@@ -189,6 +215,10 @@ where
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if self.close_sent {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        let buf = &buf[..buf.len().min(64 * 1024)];
         if self.pending_payload_len.is_none() {
             ready!(self.as_mut().poll_pending(cx))?;
             self.queue_payload(buf).map_err(std::io::Error::other)?;
@@ -219,25 +249,50 @@ where
     }
 }
 
-async fn write_request_head<S>(
-    stream: &mut S,
+enum RequestBody {
+    Download,
+    Stream,
+    Packet(usize),
+}
+
+// Keep both the session and sequence in the URL path, before the original query.
+fn session_path(path: &str, suffix: &str) -> String {
+    let (base, query) = path.split_at(path.find('?').unwrap_or(path.len()));
+    format!("{}/{}{}", base.trim_end_matches('/'), suffix, query)
+}
+
+fn request_head(
     transport: &VlessTransportConfig,
     default_host: &str,
-) -> Result<()>
-where
-    S: AsyncWrite + Unpin,
-{
+    path: &str,
+    body: RequestBody,
+) -> Result<String> {
     let host = transport.request_host(default_host);
-    let mut request = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n",
-        request_path_with_padding(&transport.path),
-        host
+    ensure!(
+        !host.contains(['\r', '\n']) && !path.bytes().any(|b| b.is_ascii_control() || b == b' '),
+        "invalid XHTTP host or path"
     );
+    let method = if matches!(body, RequestBody::Download) {
+        "GET"
+    } else {
+        "POST"
+    };
+    let mut request = format!(
+        "{method} {} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\nCache-Control: no-store\r\n",
+        request_path_with_padding(path)
+    );
+    match body {
+        RequestBody::Stream => request.push_str("Transfer-Encoding: chunked\r\n"),
+        RequestBody::Packet(n) => request.push_str(&format!("Content-Length: {n}\r\n")),
+        RequestBody::Download => {}
+    }
     for (key, value) in &transport.headers {
+        http::header::HeaderName::from_bytes(key.as_bytes())?;
+        http::HeaderValue::from_str(value)?;
         ensure!(
             !key.eq_ignore_ascii_case("content-length")
                 && !key.eq_ignore_ascii_case("transfer-encoding"),
-            "VLESS XHTTP request header {key} conflicts with chunked stream-one body"
+            "XHTTP header {key} conflicts with body framing"
         );
         if !key.eq_ignore_ascii_case("host") {
             request.push_str(key);
@@ -247,140 +302,179 @@ where
         }
     }
     request.push_str("\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .context("write VLESS XHTTP request head")?;
-    stream.flush().await.context("flush VLESS XHTTP request")
+    Ok(request)
 }
 
-async fn read_chunks<S>(
-    mut reader: ReadHalf<S>,
+async fn read_chunks<R: AsyncRead + Unpin>(
+    reader: R,
     sender: mpsc::Sender<Result<Vec<u8>, String>>,
     role: XhttpRole,
-) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+) -> Result<()> {
+    // Buffer only while we own the reader, including any bytes after the HTTP head.
+    let mut reader = BufReader::new(reader);
     if matches!(role, XhttpRole::Client) {
         let response = vless_http::read_http_head(&mut reader).await?;
         ensure_response(&response)?;
     }
+    while let Some(mut size) = chunk_size(&mut reader).await? {
+        // Never allocate the advertised chunk in full or queue 16 MiB per slot.
+        while size > 0 {
+            let mut data = vec![0; size.min(64 * 1024)];
+            reader
+                .read_exact(&mut data)
+                .await
+                .context("read XHTTP body")?;
+            size -= data.len();
+            if size == 0 {
+                chunk_end(&mut reader).await?;
+            }
+            if sender.send(Ok(data)).await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn chunk_size<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<usize>> {
+    let line = read_crlf_line(reader).await?;
+    let hex = line.split(';').next().unwrap_or_default().trim();
+    ensure!(
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid XHTTP chunk size"
+    );
+    let size = usize::from_str_radix(hex, 16)?;
+    ensure!(size <= MAX_XHTTP_CHUNK, "XHTTP chunk too large");
+    if size != 0 {
+        return Ok(Some(size));
+    }
+    let mut total = 0;
     loop {
-        let Some(payload) = read_chunk(&mut reader).await? else {
-            return Ok(());
-        };
-        if sender.send(Ok(payload)).await.is_err() {
-            return Ok(());
+        let trailer = read_crlf_line(reader).await?;
+        total += trailer.len() + 2;
+        ensure!(total <= MAX_XHTTP_LINE, "XHTTP trailers too large");
+        if trailer.is_empty() {
+            return Ok(None);
         }
     }
 }
 
-async fn read_chunk<R>(reader: &mut R) -> Result<Option<Vec<u8>>>
-where
-    R: AsyncRead + Unpin,
-{
-    let Some(line) = read_crlf_line(reader).await? else {
+async fn chunk_end<R: AsyncRead + Unpin>(reader: &mut R) -> Result<()> {
+    let mut end = [0; 2];
+    reader.read_exact(&mut end).await?;
+    ensure!(end == *b"\r\n", "invalid XHTTP chunk terminator");
+    Ok(())
+}
+
+#[cfg(test)]
+async fn read_chunk<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>> {
+    let Some(size) = chunk_size(reader).await? else {
         return Ok(None);
     };
-    let size_text = line.split_once(';').map(|(size, _)| size).unwrap_or(&line);
-    let size = usize::from_str_radix(size_text.trim(), 16)
-        .with_context(|| format!("invalid XHTTP chunk size {line}"))?;
-    ensure!(
-        size <= MAX_XHTTP_CHUNK,
-        "XHTTP chunk size {size} exceeds {MAX_XHTTP_CHUNK}"
-    );
-    if size == 0 {
-        loop {
-            let Some(trailer) = read_crlf_line(reader).await? else {
-                return Ok(None);
-            };
-            if trailer.is_empty() {
-                return Ok(None);
-            }
-        }
-    }
-    let mut payload = vec![0u8; size];
-    reader
-        .read_exact(&mut payload)
-        .await
-        .context("read VLESS XHTTP chunk payload")?;
-    let mut crlf = [0u8; 2];
-    reader
-        .read_exact(&mut crlf)
-        .await
-        .context("read VLESS XHTTP chunk terminator")?;
-    ensure!(crlf == *b"\r\n", "invalid VLESS XHTTP chunk terminator");
-    Ok(Some(payload))
+    let mut bytes = vec![0; size];
+    reader.read_exact(&mut bytes).await?;
+    chunk_end(reader).await?;
+    Ok(Some(bytes))
 }
 
-async fn read_crlf_line<R>(reader: &mut R) -> Result<Option<String>>
-where
-    R: AsyncRead + Unpin,
-{
+async fn read_crlf_line<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
     let mut line = Vec::new();
-    let mut byte = [0u8; 1];
     loop {
-        match reader.read_exact(&mut byte).await {
-            Ok(_) => {
-                line.push(byte[0]);
-                ensure!(
-                    line.len() <= MAX_XHTTP_LINE,
-                    "XHTTP chunk line exceeds {MAX_XHTTP_LINE} bytes"
-                );
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && line.is_empty() => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error).context("read VLESS XHTTP chunk line"),
-        }
+        line.push(
+            reader
+                .read_u8()
+                .await
+                .context("truncated XHTTP chunk line")?,
+        );
+        ensure!(line.len() <= MAX_XHTTP_LINE, "XHTTP chunk line too long");
         if line.ends_with(b"\r\n") {
             line.truncate(line.len() - 2);
-            return String::from_utf8(line)
-                .map(Some)
-                .context("decode VLESS XHTTP chunk line");
+            return String::from_utf8(line).context("decode XHTTP chunk line");
         }
     }
+}
+
+fn unique_header<'a>(head: &'a str, name: &str) -> Result<Option<&'a str>> {
+    let mut values = head.lines().skip(1).filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    });
+    let first = values.next();
+    ensure!(values.next().is_none(), "duplicate XHTTP {name}");
+    Ok(first)
+}
+
+fn ensure_chunked(head: &str) -> Result<()> {
+    ensure!(
+        unique_header(head, "Content-Length")?.is_none()
+            && unique_header(head, "Transfer-Encoding")?
+                .is_some_and(|v| v.eq_ignore_ascii_case("chunked")),
+        "expected chunked XHTTP body"
+    );
+    Ok(())
+}
+
+fn request_parts<'a>(
+    head: &'a str,
+    transport: &VlessTransportConfig,
+) -> Result<(&'a str, &'a str)> {
+    let mut parts = head
+        .lines()
+        .next()
+        .context("empty XHTTP request")?
+        .split_ascii_whitespace();
+    let method = parts.next().context("missing XHTTP method")?;
+    let path = parts
+        .next()
+        .context("missing XHTTP path")?
+        .split('?')
+        .next()
+        .unwrap_or_default();
+    ensure!(
+        parts.next() == Some("HTTP/1.1") && parts.next().is_none(),
+        "invalid XHTTP request line"
+    );
+    if let Some(host) = transport
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ensure!(
+            unique_header(head, "Host")?.is_some_and(|v| v.eq_ignore_ascii_case(host)),
+            "unexpected XHTTP Host"
+        );
+    }
+    let base = transport
+        .path
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let suffix = path.strip_prefix(base).context("unexpected XHTTP path")?;
+    ensure!(
+        suffix.is_empty() || suffix.starts_with('/'),
+        "unexpected XHTTP path suffix"
+    );
+    Ok((method, suffix.strip_prefix('/').unwrap_or(suffix)))
 }
 
 fn ensure_request(head: &str, transport: &VlessTransportConfig) -> Result<()> {
-    let line = head.lines().next().context("XHTTP request is empty")?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or_default();
+    let (method, suffix) = request_parts(head, transport)?;
     ensure!(
-        method.eq_ignore_ascii_case("POST"),
-        "unsupported XHTTP stream-one method {method}"
+        method == "POST" && suffix.is_empty(),
+        "invalid stream-one request"
     );
-    ensure!(
-        path_matches(path, &transport.path),
-        "unexpected XHTTP path {path}, expected {}",
-        transport.path
-    );
-    let transfer_encoding = vless_http::header_value(head, "Transfer-Encoding").unwrap_or_default();
-    ensure!(
-        transfer_encoding
-            .split(',')
-            .any(|value| value.trim().eq_ignore_ascii_case("chunked")),
-        "VLESS XHTTP request must use chunked transfer encoding"
-    );
-    Ok(())
+    ensure_chunked(head)
 }
 
 fn ensure_response(head: &str) -> Result<()> {
     ensure!(
-        head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200"),
-        "VLESS XHTTP server returned non-200 response: {}",
+        vless_http::has_status(head, "200"),
+        "unexpected XHTTP response: {}",
         head.lines().next().unwrap_or_default()
     );
-    let transfer_encoding = vless_http::header_value(head, "Transfer-Encoding").unwrap_or_default();
-    ensure!(
-        transfer_encoding
-            .split(',')
-            .any(|value| value.trim().eq_ignore_ascii_case("chunked")),
-        "VLESS XHTTP response must use chunked transfer encoding"
-    );
-    Ok(())
+    ensure_chunked(head)
 }
 
 fn response_head() -> String {
@@ -391,7 +485,8 @@ fn response_head() -> String {
 }
 
 fn append_chunk(output: &mut Vec<u8>, payload: &[u8]) {
-    output.extend_from_slice(format!("{:X}\r\n", payload.len()).as_bytes());
+    use std::io::Write as _;
+    write!(output, "{:X}\r\n", payload.len()).expect("in-memory chunk header");
     output.extend_from_slice(payload);
     output.extend_from_slice(b"\r\n");
 }
@@ -399,18 +494,6 @@ fn append_chunk(output: &mut Vec<u8>, payload: &[u8]) {
 fn request_path_with_padding(path: &str) -> String {
     let separator = if path.contains('?') { '&' } else { '?' };
     format!("{path}{separator}x_padding={}", "X".repeat(X_PADDING_LEN))
-}
-
-fn path_matches(request_path: &str, expected_path: &str) -> bool {
-    let path = request_path
-        .split_once('?')
-        .map(|(path, _)| path)
-        .unwrap_or(request_path);
-    path == expected_path
-        || (expected_path != "/"
-            && path
-                .strip_prefix(expected_path)
-                .is_some_and(|tail| tail.starts_with('/')))
 }
 
 #[cfg(test)]

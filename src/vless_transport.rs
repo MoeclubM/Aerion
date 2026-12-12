@@ -138,6 +138,11 @@ impl VlessTransportConfig {
         Self::from_network(network, path, host, headers.into_iter().collect())
     }
 
+    pub(crate) fn split_http(&self) -> bool {
+        self.kind == VlessTransportKind::Xhttp
+            && matches!(self.mode.as_str(), "stream-up" | "packet-up")
+    }
+
     pub fn request_host(&self, default_host: &str) -> String {
         self.host
             .as_deref()
@@ -184,9 +189,7 @@ pub fn normalize_xhttp_mode(mode: Option<String>) -> Result<String> {
         .to_ascii_lowercase();
     match mode.as_str() {
         "auto" | "stream-one" => Ok("stream-one".to_string()),
-        "stream-up" | "packet-up" => {
-            bail!("VLESS XHTTP mode {mode} is parsed but Aerion currently implements stream-one")
-        }
+        "stream-up" | "packet-up" => Ok(mode),
         other => bail!("unsupported VLESS XHTTP mode {other}"),
     }
 }
@@ -255,6 +258,48 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> TransportStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 pub type BoxedTransportStream = Box<dyn TransportStream>;
+
+/// Split uploads need a fresh, identically secured connection per dial.
+pub async fn connect_split_transport<F, Fut>(
+    transport: &VlessTransportConfig,
+    default_host: &str,
+    dial: F,
+) -> Result<BoxedTransportStream>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<BoxedTransportStream>> + Send + 'static,
+{
+    ensure!(transport.split_http(), "expected a split XHTTP mode");
+    vless_xhttp::connect(transport, default_host, dial).await
+}
+
+/// Create once per listener and clone into accepted connection tasks.
+#[derive(Clone)]
+pub struct ServerTransport {
+    config: VlessTransportConfig,
+    sessions: Option<vless_xhttp::Sessions>,
+}
+
+impl ServerTransport {
+    pub fn new(config: VlessTransportConfig) -> Self {
+        let sessions = config.split_http().then(vless_xhttp::Sessions::default);
+        Self { config, sessions }
+    }
+
+    pub async fn serve<S, F, Fut>(&self, stream: S, handler: F) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnMut(BoxedTransportStream) -> Fut,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        if let Some(sessions) = &self.sessions {
+            return sessions
+                .serve(Box::new(stream), &self.config, handler)
+                .await;
+        }
+        serve_server_transport(stream, &self.config, handler).await
+    }
+}
 
 pub async fn apply_client_transport<S>(
     stream: S,
