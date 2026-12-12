@@ -36,6 +36,8 @@ Unsupported options fail at config time. See [limitations.md](limitations.md).
 
 TLS session with frame multiplexing, SOCKS5 CONNECT / UDP ASSOCIATE, UoT detection, heartbeats, and padding-scheme negotiation. Server accepts a primary password plus optional `users`. Mux streams abort both directions when either side FINs, and the server shuts down the outbound TCP write half so the target does not sit in CLOSE-WAIT. Client idle TLS sessions (30s, pool size 16) are actually closed rather than dropped; a 5s sweeper reaps expired entries. Accepted and dialed TCP sockets use nodelay plus 15s keepalive.
 
+Authentication uses one TLS write for the hash, length and padding. The TLS connection and stream-open phases each have a 15 s deadline. The server reassembles split targets and UoT headers per stream. For v2 the client accepts up to 32 early PSH frames totalling at most 1 MiB before SYNACK. An interrupted frame write invalidates the TLS connection. UDP ASSOCIATE waits for the remote UoT stream to open.
+
 ### Hysteria2
 
 QUIC + HTTP/3 `POST https://hysteria/auth`, TCP request id `0x401`, UDP session/packet/fragment fields, Salamander obfs, BBR / NewReno, configurable auth timeout, single password plus extra credentials. TCP relay matches official `copyTwoWay`: the first finished direction closes both the QUIC stream and the outbound TCP.
@@ -43,6 +45,10 @@ QUIC + HTTP/3 `POST https://hysteria/auth`, TCP request id `0x401`, UDP session/
 ### Mieru
 
 TCP stream and native UDP packet underlays, Mieru v3 metadata, XChaCha20-Poly1305, password hashing with time-window keys, SOCKS CONNECT and UDP packet-over-stream, traffic-pattern TCP fragmentation and padding. Session heartbeat is 5s ± 1s; write failure closes the session (`closeSessionRequest`). Closed sessions are reaped every 5s, and a TCP underlay with no remaining sessions is shut down on the same interval. SOCKS CONNECT relay closes both the Mieru session and the outbound TCP when either side FINs. Nonzero low-entropy patterns fail explicitly.
+
+Client and server count SOCKS payload bytes on both underlays. A new session denied by a user limit is closed independently. The client may retry registration after an idle close, before sending the SOCKS request. It never retries an ambiguous CONNECT. TCP uses up to 32 KiB per write, with 8 KiB client records for a SOCKS open taking at least 8 ms. That measurement includes remote target setup.
+
+For UDP, cumulative acknowledgments on reverse DATA still update receive credit. Only standalone duplicate ACKs trigger fast retransmit. The sender caps CUBIC by the receive window and a queue-delay estimate. A reopened zero window is advertised immediately and again after the retransmission timeout if there is no intervening traffic. UDP close requests allow two retries while the session is still registered.
 
 ### Naive
 

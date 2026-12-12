@@ -474,21 +474,25 @@ async fn vless_transport_echo(transport: VlessTransportConfig) -> Result<()> {
     std::fs::write(&key_path, certified.signing_key.serialize_pem())?;
 
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
-    let server_addr = unused_tcp_addr()?;
-    let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
-        listen: server_addr,
-        user_id: user_id.clone(),
-        users: Vec::new(),
-        tls: true,
-        cert_path,
-        key_path,
-        certificates: Vec::new(),
-        key: None,
-        flow: String::new(),
-        reality: None,
-        transport: transport.clone(),
-        ech: None,
-    }));
+    let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = server_listener.local_addr()?;
+    let server_task = tokio::spawn(aerion::vless::run_vless_server_listener(
+        server_listener,
+        VlessServerConfig {
+            listen: server_addr,
+            user_id: user_id.clone(),
+            users: Vec::new(),
+            tls: true,
+            cert_path,
+            key_path,
+            certificates: Vec::new(),
+            key: None,
+            flow: String::new(),
+            reality: None,
+            transport: transport.clone(),
+            ech: None,
+        },
+    ));
 
     let client_listener = TcpListener::bind("127.0.0.1:0").await?;
     let client_addr = client_listener.local_addr()?;

@@ -29,6 +29,7 @@ pub(super) const DATA_SERVER_TO_CLIENT: u8 = 7;
 pub(super) const ACK_CLIENT_TO_SERVER: u8 = 8;
 pub(super) const ACK_SERVER_TO_CLIENT: u8 = 9;
 pub(super) const STATUS_OK: u8 = 0;
+pub(super) const STATUS_QUOTA_EXHAUSTED: u8 = 1;
 
 pub(super) struct MieruReplayCache {
     inner: ReplayCache<[u8; 32]>,

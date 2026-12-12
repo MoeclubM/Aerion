@@ -229,6 +229,9 @@ enum SessionCommand {
         piggyback: bool,
     },
     Close,
+    // The remote already closed the session. Stop queued retransmissions
+    // even if a local SOCKS task still holds a sender.
+    PeerClosed,
 }
 
 #[derive(Clone)]
@@ -1628,7 +1631,7 @@ async fn run_mieru_packet_server(
         {
             // Every packet still passes AEAD, timestamp, hint and replay checks.
             // Reuse the authenticated underlay key and writer until key rotation.
-            handle_server_segment(
+            if let Err(error) = handle_server_segment(
                 segment,
                 cached.writer.clone(),
                 sessions.clone(),
@@ -1640,7 +1643,10 @@ async fn run_mieru_packet_server(
                 None,
                 None,
             )
-            .await?;
+            .await
+            {
+                tracing::warn!("Mieru packet from {peer} failed: {error:#}");
+            }
             continue;
         }
         let (segment, user, cipher) = match decode_mieru_packet_segment_for_server(
@@ -1697,7 +1703,7 @@ async fn run_mieru_packet_server(
                 },
             );
         }
-        handle_server_segment(
+        if let Err(error) = handle_server_segment(
             segment,
             writer,
             sessions.clone(),
@@ -1709,7 +1715,10 @@ async fn run_mieru_packet_server(
             None,
             None,
         )
-        .await?;
+        .await
+        {
+            tracing::warn!("Mieru packet from {peer} failed: {error:#}");
+        }
     }
 }
 
@@ -1734,9 +1743,29 @@ async fn handle_server_segment(
                     .await?;
                 return Ok(());
             }
-            let core_session = core
-                .authenticate_from(&user.core_credential(), peer)
-                .await?;
+            // Admission limits apply to one logical session. Propagating
+            // this error would stop a shared TCP stream or the UDP listener.
+            let core_session = match core.authenticate_from(&user.core_credential(), peer).await {
+                Ok(session) => session,
+                Err(error) => {
+                    tracing::warn!("Mieru session {session_id} admission rejected: {error:#}");
+                    return writer
+                        .lock()
+                        .await
+                        .write_segment(MieruSegment {
+                            metadata: MieruMetadata::Session(MieruSessionMetadata {
+                                protocol: CLOSE_SESSION_REQUEST,
+                                session_id,
+                                seq: 0,
+                                status_code: wire::STATUS_QUOTA_EXHAUSTED,
+                                payload_len: 0,
+                                suffix_len: 0,
+                            }),
+                            payload: Vec::new(),
+                        })
+                        .await;
+                }
+            };
             let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
             let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
             let flow = ReceiveFlow::new(mtu);
@@ -2084,6 +2113,7 @@ async fn run_mieru_session_output(
                             flow.ack(un_ack_seq, window_size, piggyback, next_seq, &mut unacked);
                         }
                         SessionCommand::Close => { closing = true; }
+                        SessionCommand::PeerClosed => return Ok(()),
 
                     }
                 }
@@ -2314,7 +2344,7 @@ async fn close_packet_session(
         let deadline = Instant::now() + delay.min(Duration::from_secs(2));
         loop {
             match tokio::time::timeout_at(deadline, outbound.recv()).await {
-                Ok(None) => return Ok(()),
+                Ok(None | Some(SessionCommand::PeerClosed)) => return Ok(()),
                 Ok(Some(_)) => continue,
                 Err(_) => break,
             }
@@ -2340,7 +2370,9 @@ async fn owns_session(
 }
 
 async fn close_mieru_session_entry(sessions: &MieruSessionMap, session_id: u32) {
-    sessions.lock().await.remove(&session_id);
+    if let Some(entry) = sessions.lock().await.remove(&session_id) {
+        let _ = entry.outbound.send(SessionCommand::PeerClosed);
+    }
 }
 
 fn jittered_heartbeat_interval_ms() -> Result<u64> {

@@ -119,19 +119,23 @@ async fn vmess_transport_echo(transport: VlessTransportConfig) -> Result<()> {
     });
 
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
-    let server_addr = unused_tcp_addr()?;
-    let server_task = tokio::spawn(run_vmess_server(VmessServerConfig {
-        listen: server_addr,
-        user_id: user_id.clone(),
-        users: Vec::new(),
-        tls: false,
-        cert_path: None,
-        key_path: None,
-        certificates: Vec::new(),
-        key: None,
-        transport: transport.clone(),
-        ech: None,
-    }));
+    let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = server_listener.local_addr()?;
+    let server_task = tokio::spawn(aerion::vmess::run_vmess_server_listener(
+        server_listener,
+        VmessServerConfig {
+            listen: server_addr,
+            user_id: user_id.clone(),
+            users: Vec::new(),
+            tls: false,
+            cert_path: None,
+            key_path: None,
+            certificates: Vec::new(),
+            key: None,
+            transport: transport.clone(),
+            ech: None,
+        },
+    ));
 
     let client_listener = TcpListener::bind("127.0.0.1:0").await?;
     let client_addr = client_listener.local_addr()?;

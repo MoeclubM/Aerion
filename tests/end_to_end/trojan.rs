@@ -125,19 +125,23 @@ async fn trojan_transport_echo(transport: VlessTransportConfig) -> Result<()> {
     std::fs::write(&cert_path, certified.cert.pem())?;
     std::fs::write(&key_path, certified.signing_key.serialize_pem())?;
 
-    let server_addr = unused_tcp_addr()?;
-    let server_task = tokio::spawn(run_trojan_server(TrojanServerConfig {
-        listen: server_addr,
-        password: "unused-password".to_string(),
-        users: vec!["test-password".to_string()],
-        cert_path,
-        key_path,
-        certificates: Vec::new(),
-        key: None,
-        transport: transport.clone(),
-        ech: None,
-        fallback: TrojanServerConfig::default_fallback(),
-    }));
+    let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = server_listener.local_addr()?;
+    let server_task = tokio::spawn(aerion::trojan::run_trojan_server_listener(
+        server_listener,
+        TrojanServerConfig {
+            listen: server_addr,
+            password: "unused-password".to_string(),
+            users: vec!["test-password".to_string()],
+            cert_path,
+            key_path,
+            certificates: Vec::new(),
+            key: None,
+            transport: transport.clone(),
+            ech: None,
+            fallback: TrojanServerConfig::default_fallback(),
+        },
+    ));
 
     let client_listener = TcpListener::bind("127.0.0.1:0").await?;
     let client_addr = client_listener.local_addr()?;

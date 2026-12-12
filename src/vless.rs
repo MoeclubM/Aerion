@@ -134,6 +134,14 @@ pub async fn run_vless_server(config: VlessServerConfig) -> Result<()> {
 }
 
 pub async fn run_vless_server_with_core(config: VlessServerConfig, core: ProxyCore) -> Result<()> {
+    validate_server(&config)?;
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("bind VLESS server on {}", config.listen))?;
+    serve_listener(listener, config, core).await
+}
+
+fn validate_server(config: &VlessServerConfig) -> Result<()> {
     ensure!(
         !(config.reality.is_some()
             && config
@@ -155,9 +163,25 @@ pub async fn run_vless_server_with_core(config: VlessServerConfig, core: ProxyCo
                 .is_some_and(TlsEchServerKeys::is_configured),
         "VLESS Vision DIRECT with server ECH is not implemented"
     );
-    let listener = TcpListener::bind(config.listen)
-        .await
-        .with_context(|| format!("bind VLESS server on {}", config.listen))?;
+    Ok(())
+}
+
+/// Use a listener already bound by the caller. Its port remains reserved
+/// between address discovery and the first incoming connection.
+pub async fn run_vless_server_listener(
+    listener: TcpListener,
+    config: VlessServerConfig,
+) -> Result<()> {
+    validate_server(&config)?;
+    let core = ProxyCore::from_credentials(&config.user_id, &config.users);
+    serve_listener(listener, config, core).await
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    config: VlessServerConfig,
+    core: ProxyCore,
+) -> Result<()> {
     let acceptor = if config.reality.is_none() && config.tls {
         Some(tls::build_server_tls_acceptor(&ServerTlsMaterial {
             cert_path: tls::present_path(&config.cert_path).map(PathBuf::from),

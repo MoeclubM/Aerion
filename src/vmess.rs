@@ -216,6 +216,24 @@ pub async fn run_vmess_server_with_core(config: VmessServerConfig, core: ProxyCo
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind VMess server on {}", config.listen))?;
+    serve_listener(listener, config, core).await
+}
+
+/// Use a listener already bound by the caller. Its port remains reserved
+/// between address discovery and the first incoming connection.
+pub async fn run_vmess_server_listener(
+    listener: TcpListener,
+    config: VmessServerConfig,
+) -> Result<()> {
+    let core = ProxyCore::from_credentials(&config.user_id, &config.users);
+    serve_listener(listener, config, core).await
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    config: VmessServerConfig,
+    core: ProxyCore,
+) -> Result<()> {
     let users = vmess_users(&config.user_id, &config.users)?;
     let acceptor = if config.tls {
         Some(tls::build_server_tls_acceptor(&ServerTlsMaterial {

@@ -331,13 +331,17 @@ async fn exchange(socks: SocketAddr, sizes: &[usize]) -> Result<Vec<f64>> {
 const UDP_SIZES: [usize; 6] = [1, 64, 512, 1200, 1401, 4096];
 
 async fn datagrams(socks: SocketAddr) -> Result<()> {
+    datagram_sizes(socks, &UDP_SIZES).await
+}
+
+async fn datagram_sizes(socks: SocketAddr, sizes: &[usize]) -> Result<()> {
     let echo = UdpSocket::bind(LOCAL).await?;
     let addr = echo.local_addr()?;
     let assoc = aerion::socks::udp_associate(socks).await?;
     assoc.udp.connect(assoc.bind).await?;
     let mut buffer = vec![0; 65536];
-    for n in UDP_SIZES {
-        let bytes = vec![n as u8; n];
+    for &n in sizes {
+        let bytes: Vec<u8> = (0..n).map(|i| ((i * 31 + n) % 251) as u8).collect();
         let packet = aerion::uot::encode_socks_udp_packet(&ProxyTarget::Ip(addr), &bytes)?;
         assoc.udp.send(&packet).await?;
         let (len, peer) = echo.recv_from(&mut buffer).await?;
@@ -521,4 +525,66 @@ async fn mieru_udp_recovers_after_loss_on_both_open_paths() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })
     .await?
+}
+
+// Hitting an admission limit must not cancel a prior stream or terminate
+// the shared listener. Releasing the limit must permit new opens immediately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_rejected_session_does_not_interrupt_its_siblings() -> Result<()> {
+    for link in LINKS {
+        timeout(Duration::from_secs(12), async {
+            let f = Fixture::start(link, Reference::Neither).await?;
+            f.server
+                .set_limits(
+                    "default",
+                    aerion::CoreUserLimits {
+                        max_online_sessions: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let listener = TcpListener::bind(LOCAL).await?;
+            let target = ProxyTarget::Ip(listener.local_addr()?);
+            let mut first = aerion::socks::connect_tcp(f.socks, &target).await?;
+            let (mut remote, _) = listener.accept().await?;
+            ensure!(
+                aerion::socks::udp_associate(f.socks).await.is_err(),
+                "{link:?} reported success for rejected association"
+            );
+            f.server.set_limits("default", Default::default()).await?;
+            let mut message = [0; 4];
+            first.write_all(b"ping").await?;
+            remote.read_exact(&mut message).await?;
+            ensure!(&message == b"ping");
+            remote.write_all(b"pong").await?;
+            first.read_exact(&mut message).await?;
+            ensure!(&message == b"pong");
+            exchange(f.socks, &[64, 65536]).await?;
+            datagrams(f.socks).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .with_context(|| format!("{link:?} admission isolation"))??;
+    }
+    Ok(())
+}
+
+// Linux allows a full IPv4 UDP payload (65,507 bytes), including the
+// ten-byte SOCKS IPv4 header. Other platforms can set smaller socket limits.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_and_maximum_socks_datagrams_stay_separate() -> Result<()> {
+    for link in LINKS {
+        timeout(Duration::from_secs(20), async {
+            let f = Fixture::start(link, Reference::Neither).await?;
+            datagram_sizes(
+                f.socks,
+                &[0, 1, 8192, 16384, 32767, 32768, 32769, 65497, 64],
+            )
+            .await
+        })
+        .await
+        .with_context(|| format!("{link:?} large UDP datagrams"))??;
+    }
+    Ok(())
 }

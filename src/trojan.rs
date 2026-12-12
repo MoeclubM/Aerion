@@ -122,6 +122,24 @@ pub async fn run_trojan_server_with_core(
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind Trojan server on {}", config.listen))?;
+    serve_listener(listener, config, core).await
+}
+
+/// Use a listener already bound by the caller. Its port remains reserved
+/// between address discovery and the first incoming connection.
+pub async fn run_trojan_server_listener(
+    listener: TcpListener,
+    config: TrojanServerConfig,
+) -> Result<()> {
+    let core = ProxyCore::from_credentials(&config.password, &config.users);
+    serve_listener(listener, config, core).await
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    config: TrojanServerConfig,
+    core: ProxyCore,
+) -> Result<()> {
     let acceptor = tls::build_server_tls_acceptor(&ServerTlsMaterial {
         cert_path: tls::present_path(&config.cert_path).map(PathBuf::from),
         key_path: tls::present_path(&config.key_path).map(PathBuf::from),
