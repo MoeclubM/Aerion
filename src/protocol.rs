@@ -420,6 +420,18 @@ pub fn encode_target(target: &ProxyTarget) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
+// The address length can be known before all its bytes arrive. The same
+// SOCKS encoding appears in AnyTLS stream headers and UOT v2 requests.
+pub(crate) fn target_length(payload: &[u8]) -> Result<Option<usize>> {
+    match payload.first() {
+        None => Ok(None),
+        Some(0x01) => Ok(Some(7)),
+        Some(0x04) => Ok(Some(19)),
+        Some(0x03) => Ok(payload.get(1).map(|len| 4 + usize::from(*len))),
+        Some(other) => bail!("unsupported target address type: {other}"),
+    }
+}
+
 pub fn decode_target(payload: &[u8]) -> Result<(ProxyTarget, &[u8])> {
     ensure!(!payload.is_empty(), "target payload is empty");
     match payload[0] {

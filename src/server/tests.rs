@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::encode_target;
 
 fn test_acceptor() -> Result<ServerTlsAcceptor> {
     tls::init_crypto();
@@ -130,4 +131,71 @@ async fn queued_dial_does_not_block_mux_parser_and_fin_cancels_it() -> Result<()
     );
     connection_abort.trigger();
     Ok(())
+}
+
+#[tokio::test]
+async fn split_headers_interleave_and_bad_targets_only_fail_one_stream() -> Result<()> {
+    let acceptor = test_acceptor()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let peer = TcpStream::connect(listener.local_addr()?).await?;
+    let (stream, _) = listener.accept().await?;
+    let connector = tokio_rustls::TlsConnector::from(tls::client_config(true));
+    let (stream, peer) = tokio::join!(
+        acceptor.accept(stream),
+        connector.connect(rustls::pki_types::ServerName::try_from("localhost")?, peer)
+    );
+    let mut peer = peer?;
+    let core = ProxyCore::from_credentials("secret", &[]);
+    let abort = Arc::new(TaskAbort::new());
+    let serving = tokio::spawn(serve_session(
+        EarlyDataTlsStream::new(stream?, Vec::new()),
+        PaddingScheme::default(),
+        core.authenticate("secret").await?,
+        60,
+        abort.clone(),
+    ));
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let settings = format!("v=2\npadding-md5={}", PaddingScheme::default().md5());
+        write_frame(&mut peer, CMD_SETTINGS, 0, settings.as_bytes()).await?;
+        assert_eq!(read_frame(&mut peer).await?.cmd, CMD_SERVER_SETTINGS);
+        for id in 1..=4 {
+            write_frame(&mut peer, CMD_SYN, id, &[]).await?;
+        }
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp = encode_target(&ProxyTarget::Ip(target.local_addr()?))?;
+        write_frame(&mut peer, CMD_PSH, 1, &tcp[..1]).await?;
+        write_frame(&mut peer, CMD_PSH, 2, &[0xff]).await?;
+        let error = read_frame(&mut peer).await?;
+        assert_eq!((error.cmd, error.stream_id), (CMD_SYNACK, 2));
+        assert!(!error.payload.is_empty());
+        write_frame(&mut peer, CMD_PSH, 3, &[4, 0, 0]).await?;
+        write_frame(&mut peer, CMD_FIN, 3, &[]).await?;
+        let mut uot_header = encode_target(&uot::magic_target())?;
+        uot_header.extend(uot::encode_v2_associate_request()?);
+        for byte in uot_header {
+            write_frame(&mut peer, CMD_PSH, 4, &[byte]).await?;
+        }
+        let ack = read_frame(&mut peer).await?;
+        assert_eq!(
+            (ack.cmd, ack.stream_id, ack.payload),
+            (CMD_SYNACK, 4, vec![])
+        );
+        let mut tail = tcp[1..].to_vec();
+        tail.extend_from_slice(b"hello");
+        write_frame(&mut peer, CMD_PSH, 1, &tail).await?;
+        let (mut remote, _) = target.accept().await?;
+        let ack = read_frame(&mut peer).await?;
+        assert_eq!(
+            (ack.cmd, ack.stream_id, ack.payload),
+            (CMD_SYNACK, 1, vec![])
+        );
+        let mut bytes = [0; 5];
+        remote.read_exact(&mut bytes).await?;
+        assert_eq!(&bytes, b"hello");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    abort.trigger();
+    serving.abort();
+    result?
 }

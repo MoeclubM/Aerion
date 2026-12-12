@@ -154,13 +154,17 @@ impl SharedClientSession {
             return Ok(session);
         }
         let padding = self.padding.lock().await.clone();
-        ClientSession::connect(
-            &self.config,
-            self.tls_config.clone(),
-            padding,
-            self.padding.clone(),
+        tokio::time::timeout(
+            crate::io_util::HANDSHAKE_TIMEOUT,
+            ClientSession::connect(
+                &self.config,
+                self.tls_config.clone(),
+                padding,
+                self.padding.clone(),
+            ),
         )
         .await
+        .context("AnyTLS TLS handshake timed out")?
     }
 
     async fn release(&self, session: ClientSession) {
@@ -233,6 +237,7 @@ struct ClientSession {
     server_v2: Arc<AtomicBool>,
 }
 
+#[derive(Debug)]
 enum StreamEvent {
     SynAck(Vec<u8>),
     Payload(Vec<u8>),
@@ -244,7 +249,7 @@ struct ClientStream {
     stream_id: u32,
     writer: Arc<Mutex<PaddedFrameWriter<WriteHalf<TlsStream<TcpStream>>>>>,
     events: mpsc::Receiver<StreamEvent>,
-    pending: Option<Vec<u8>>,
+    pending: VecDeque<Vec<u8>>,
     registration: StreamRegistration,
 }
 
@@ -257,6 +262,12 @@ struct StreamRegistration {
 impl StreamRegistration {
     async fn finish(&mut self) {
         self.unregister();
+        if !self.session.is_alive() {
+            // No FIN may follow an interrupted frame on the same TLS byte stream.
+            self.session.close("interrupted stream write").await;
+            self.finished = true;
+            return;
+        }
         let result = tokio::time::timeout(SESSION_CLOSE_TIMEOUT, async {
             self.session
                 .writer
@@ -290,6 +301,67 @@ impl Drop for StreamRegistration {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 let session = self.session.clone();
                 runtime.spawn(async move { session.close("stream task cancelled").await });
+            }
+        }
+    }
+}
+
+// A FIN or quota cancellation can win select! while a TLS write is pending.
+// Dropping a waiter for the mutex is harmless. Dropping a writer after it
+// started the frame must evict the TLS connection from the idle pool.
+struct FrameWriteGuard<'a>(Option<&'a TaskAbort>);
+impl Drop for FrameWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(abort) = self.0 {
+            abort.trigger();
+        }
+    }
+}
+
+async fn write_stream_payload<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &Mutex<PaddedFrameWriter<W>>,
+    abort: &TaskAbort,
+    stream_id: u32,
+    payload: &[u8],
+) -> Result<()> {
+    let mut writer = writer.lock().await;
+    ensure!(!abort.is_triggered(), "AnyTLS session closed");
+    let mut guard = FrameWriteGuard(Some(abort));
+    writer.write_payload_chunks(stream_id, payload).await?;
+    guard.0 = None;
+    Ok(())
+}
+
+async fn await_stream_open(
+    events: &mut mpsc::Receiver<StreamEvent>,
+    server_v2: &AtomicBool,
+) -> Result<VecDeque<Vec<u8>>> {
+    let mut pending = VecDeque::new();
+    let mut bytes = 0;
+    loop {
+        match events
+            .recv()
+            .await
+            .context("Aerion stream closed before SYNACK")?
+        {
+            StreamEvent::SynAck(payload) if payload.is_empty() => return Ok(pending),
+            StreamEvent::SynAck(payload) => {
+                bail!("stream open failed: {}", String::from_utf8_lossy(&payload))
+            }
+            StreamEvent::Error(error) => bail!("{error}"),
+            StreamEvent::Fin => bail!("stream closed before SYNACK"),
+            StreamEvent::Payload(payload) => {
+                // v1 can open on data. v2 must preserve every early PSH in order
+                // while still waiting for a successful SYNACK.
+                bytes += payload.len();
+                ensure!(
+                    pending.len() < 32 && bytes <= 1024 * 1024,
+                    "AnyTLS pre-SYNACK data limit exceeded"
+                );
+                pending.push_back(payload);
+                if !server_v2.load(Ordering::SeqCst) {
+                    return Ok(pending);
+                }
             }
         }
     }
@@ -386,6 +458,19 @@ impl ClientSession {
         target: ProxyTarget,
         initial_payload: Vec<u8>,
     ) -> Result<ClientStream> {
+        tokio::time::timeout(
+            crate::io_util::HANDSHAKE_TIMEOUT,
+            self.start_stream(target, initial_payload),
+        )
+        .await
+        .context("AnyTLS stream open timed out")?
+    }
+
+    async fn start_stream(
+        &self,
+        target: ProxyTarget,
+        initial_payload: Vec<u8>,
+    ) -> Result<ClientStream> {
         if let Some(error) = self.closed.lock().await.clone() {
             bail!("Aerion client session is closed: {error}");
         }
@@ -424,52 +509,20 @@ impl ClientSession {
                 .await?;
         }
 
-        let mut pending_payload = None;
-        loop {
-            let event = events_rx
-                .recv()
-                .await
-                .context("Aerion stream closed before SYNACK")?;
-            match event {
-                StreamEvent::SynAck(payload) if payload.is_empty() => {
-                    return Ok(ClientStream {
-                        stream_id,
-                        writer: self.writer.clone(),
-                        events: events_rx,
-                        pending: pending_payload,
-                        registration,
-                    });
-                }
-                StreamEvent::SynAck(payload) => {
-                    bail!("stream open failed: {}", String::from_utf8_lossy(&payload));
-                }
-                StreamEvent::Error(error) => {
-                    bail!("{error}");
-                }
-                StreamEvent::Fin => {
-                    bail!("stream closed before SYNACK");
-                }
-                StreamEvent::Payload(payload) => {
-                    if self.server_v2.load(Ordering::SeqCst) {
-                        pending_payload = Some(payload);
-                        continue;
-                    }
-                    return Ok(ClientStream {
-                        stream_id,
-                        writer: self.writer.clone(),
-                        events: events_rx,
-                        pending: Some(payload),
-                        registration,
-                    });
-                }
-            }
-        }
+        let pending = await_stream_open(&mut events_rx, &self.server_v2).await?;
+        Ok(ClientStream {
+            stream_id,
+            writer: self.writer.clone(),
+            events: events_rx,
+            pending,
+            registration,
+        })
     }
 }
 
 impl ClientStream {
     async fn read_payload(&mut self) -> Result<Option<Vec<u8>>> {
-        if let Some(payload) = self.pending.take() {
+        if let Some(payload) = self.pending.pop_front() {
             return Ok(Some(payload));
         }
         loop {
@@ -552,6 +605,7 @@ async fn relay_tcp_counted(
 ) -> Result<()> {
     let stream_id = stream.stream_id;
     let writer = stream.writer.clone();
+    let abort = stream.registration.session.abort.clone();
     let (mut local_reader, mut local_writer) = local.into_split();
     let uplink_session = session.clone();
     let uplink = async {
@@ -565,11 +619,7 @@ async fn relay_tcp_counted(
                 return Ok::<(), anyhow::Error>(());
             }
             uplink_session.record_upload(read).await?;
-            writer
-                .lock()
-                .await
-                .write_payload_chunks(stream_id, &buffer[..read])
-                .await?;
+            write_stream_payload(&writer, &abort, stream_id, &buffer[..read]).await?;
         }
     };
     let downlink = async {
@@ -607,16 +657,24 @@ async fn handle_udp_associate_counted(
         .await
         .with_context(|| format!("bind SOCKS UDP associate socket on {bind_ip}:0"))?;
     let udp_addr = udp.local_addr()?;
-    socks::write_reply_with_bind(&mut control, 0x00, udp_addr).await?;
-
     let core_session = if let Some(core) = core.as_ref() {
         core.authenticate_from(&config.password, peer).await?
     } else {
         CoreSession::disabled()
     };
-    let mut stream = session
+    // A UDP association only succeeds once its remote UOT stream is ready.
+    let mut stream = match session
         .open_stream(uot::magic_target(), uot::encode_v2_associate_request()?)
-        .await?;
+        .await
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ =
+                socks::write_reply(&mut control, socks::reply_code_for_proxy_error(&error)).await;
+            return Err(error);
+        }
+    };
+    socks::write_reply_with_bind(&mut control, 0x00, udp_addr).await?;
     let udp = Arc::new(udp);
     let (client_tx, client_rx) = tokio::sync::watch::channel(None);
 
@@ -624,6 +682,7 @@ async fn handle_udp_associate_counted(
         let udp = udp.clone();
         let stream_id = stream.stream_id;
         let writer = stream.writer.clone();
+        let abort = stream.registration.session.abort.clone();
         let core_session = core_session.clone();
         async move {
             let mut buffer = vec![0u8; u16::MAX as usize + 32];
@@ -636,11 +695,7 @@ async fn handle_udp_associate_counted(
                 client_tx.send_replace(Some(peer));
                 core_session.record_upload(payload.len()).await?;
                 let packet = uot::encode_associate_packet(&target, payload)?;
-                writer
-                    .lock()
-                    .await
-                    .write_payload_chunks(stream_id, &packet)
-                    .await?;
+                write_stream_payload(&writer, &abort, stream_id, &packet).await?;
             }
         }
     };

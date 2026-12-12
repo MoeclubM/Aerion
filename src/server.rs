@@ -3,8 +3,8 @@ use crate::padding::PaddingScheme;
 use crate::protocol::{
     CMD_ALERT, CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
     CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING_SCHEME, CMD_WASTE, Frame, ProxyTarget,
-    decode_target, encode_target, parse_settings, read_auth_preface_hash, read_frame,
-    resolve_target_addr, target_name, write_frame, write_payload_chunks,
+    decode_target, parse_settings, read_auth_preface_hash, read_frame, resolve_target_addr,
+    target_length, target_name, write_frame, write_payload_chunks,
 };
 use crate::socket_protect;
 use crate::task_abort::TaskAbort;
@@ -235,8 +235,9 @@ async fn serve_session(
     let (mut reader, writer) = split(tls_stream);
     let writer = Arc::new(Mutex::new(writer));
     let mut received_settings = false;
-    let mut pending = HashSet::new();
-    let mut pending_uot: HashMap<u32, (ProxyTarget, Vec<u8>)> = HashMap::new();
+    let mut pending = HashMap::<u32, Vec<u8>>::new();
+    // A subset of pending SYNs, counted separately to keep the UOT limit.
+    let mut pending_uot = HashSet::new();
     let mut streams: HashMap<u32, StreamControl> = HashMap::new();
     let dial_budget = Arc::new(Semaphore::new(MAX_PENDING_DIALS));
     let mut heartbeat = interval(Duration::from_secs(heartbeat_interval_secs));
@@ -263,7 +264,7 @@ async fn serve_session(
         match frame.cmd {
             CMD_SYN => {
                 ensure!(
-                    streams.len() + pending.len() + pending_uot.len() < MAX_SESSION_STREAMS,
+                    streams.len() + pending.len() < MAX_SESSION_STREAMS,
                     "AnyTLS session stream limit exceeded"
                 );
                 if !received_settings {
@@ -272,7 +273,12 @@ async fn serve_session(
                         .await?;
                     bail!("client did not send settings before SYN");
                 }
-                pending.insert(frame.stream_id);
+                ensure!(
+                    !streams.contains_key(&frame.stream_id)
+                        && !pending.contains_key(&frame.stream_id),
+                    "duplicate AnyTLS stream id"
+                );
+                pending.insert(frame.stream_id, Vec::new());
             }
             CMD_PSH if streams.contains_key(&frame.stream_id) => {
                 let sender = streams
@@ -284,27 +290,45 @@ async fn serve_session(
                     streams.remove(&frame.stream_id);
                 }
             }
-            CMD_PSH if pending_uot.contains_key(&frame.stream_id) => {
+            CMD_PSH if pending.contains_key(&frame.stream_id) => {
                 let stream_id = frame.stream_id;
-                let (_, payload) = pending_uot
-                    .get_mut(&stream_id)
-                    .expect("pending UOT stream key exists");
-                ensure!(
-                    payload.len() + frame.payload.len() <= MAX_UOT_BUFFER,
-                    "pending UOT buffer exceeded"
-                );
-                payload.extend_from_slice(&frame.payload);
-                if uot::v2_request_complete(payload)? {
-                    let (target, payload) = pending_uot
-                        .remove(&stream_id)
-                        .expect("pending UOT stream key exists");
-                    let mut frame_payload = encode_target(&target)?;
-                    frame_payload.extend_from_slice(&payload);
-                    match open_stream(
+                let mut payload = pending
+                    .remove(&stream_id)
+                    .expect("pending stream id exists");
+                // PSH is a byte stream. A SOCKS address, the optional UOT
+                // request, and the first application write can split anywhere.
+                if payload.is_empty() {
+                    payload = frame.payload;
+                } else {
+                    ensure!(
+                        payload.len() + frame.payload.len() <= MAX_UOT_BUFFER,
+                        "pending stream header buffer exceeded"
+                    );
+                    payload.extend_from_slice(&frame.payload);
+                }
+                let result = async {
+                    if !target_length(&payload)?.is_some_and(|n| payload.len() >= n) {
+                        pending.insert(stream_id, payload);
+                        return Ok::<_, anyhow::Error>(None);
+                    }
+                    let (target, initial) = decode_target(&payload)?;
+                    if uot::is_magic_target(&target)
+                        && !uot::is_legacy_magic_target(&target)
+                        && !uot::v2_request_complete(initial)?
+                    {
+                        pending_uot.insert(stream_id);
+                        ensure!(
+                            pending_uot.len() <= MAX_PENDING_UOT,
+                            "pending UOT stream map exceeded"
+                        );
+                        pending.insert(stream_id, payload);
+                        return Ok(None);
+                    }
+                    open_stream(
                         Frame {
                             cmd: CMD_PSH,
                             stream_id,
-                            payload: frame_payload,
+                            payload,
                         },
                         writer.clone(),
                         session.clone(),
@@ -312,45 +336,30 @@ async fn serve_session(
                         dial_budget.clone(),
                     )
                     .await
-                    {
-                        Ok((opened_id, control)) => {
-                            streams.insert(opened_id, control);
-                        }
-                        Err(error) => {
-                            tracing::warn!("open stream failed: {error:?}");
-                        }
-                    }
+                    .map(Some)
                 }
-            }
-            CMD_PSH if pending.remove(&frame.stream_id) => {
-                let (target, initial_payload) = decode_target(&frame.payload)?;
-                if uot::is_magic_target(&target)
-                    && !uot::is_legacy_magic_target(&target)
-                    && !uot::v2_request_complete(initial_payload)?
-                {
-                    pending_uot.insert(frame.stream_id, (target, initial_payload.to_vec()));
-                    ensure!(
-                        pending_uot.len() <= MAX_PENDING_UOT,
-                        "pending UOT stream map exceeded"
-                    );
-                    continue;
-                }
-                match open_stream(
-                    frame,
-                    writer.clone(),
-                    session.clone(),
-                    connection_abort.clone(),
-                    dial_budget.clone(),
-                )
-                .await
-                {
-                    Ok((stream_id, control)) => {
-                        streams.insert(stream_id, control);
+                .await;
+                match result {
+                    Ok(None) => continue,
+                    Ok(Some((id, control))) => {
+                        streams.insert(id, control);
                     }
                     Err(error) => {
-                        tracing::warn!("open stream failed: {error:?}");
+                        // A malformed stream or failed UDP dial must not strand
+                        // the opener or tear down unrelated streams.
+                        let detail = format!("{error:#}");
+                        let bytes = detail.as_bytes();
+                        let mut writer = writer.lock().await;
+                        write_frame(
+                            &mut *writer,
+                            CMD_SYNACK,
+                            stream_id,
+                            &bytes[..bytes.len().min(4096)],
+                        )
+                        .await?;
                     }
                 }
+                pending_uot.remove(&stream_id);
             }
             CMD_FIN => {
                 streams.remove(&frame.stream_id);
@@ -611,7 +620,7 @@ async fn open_uot_stream(
             _ = uplink_connection_abort.cancelled() => Ok(()),
             _ = uplink_abort.cancelled() => Ok(()),
             result = async {
-            let mut pending = Vec::new();
+            let mut pending = bytes::BytesMut::new();
             loop {
                 let packet = tokio::select! {
                     _ = uplink_abort.cancelled() => break,
@@ -627,11 +636,11 @@ async fn open_uot_stream(
                     "pending UOT buffer exceeded"
                 );
                 pending.extend_from_slice(&packet);
-                while let Some((target, payload, connected)) =
-                    uot::take_stream_packet(&request, &mut pending)?
+                while let Some((target, payload)) =
+                    uot::next_stream_packet(&request, &mut pending)?
                 {
                     uplink_session.record_upload(payload.len()).await?;
-                    if connected {
+                    if request.is_connect {
                         let sent = uplink_udp
                             .send(&payload)
                             .await

@@ -193,23 +193,31 @@ pub fn encode_socks_udp_packet(source: &ProxyTarget, payload: &[u8]) -> Result<V
 }
 
 fn v2_request_len(packet: &[u8]) -> Result<Option<usize>> {
-    if packet.len() < 2 {
+    let Some((_, address)) = packet.split_first() else {
+        return Ok(None);
+    };
+    Ok(crate::protocol::target_length(address)?.map(|length| 1 + length))
+}
+
+// A connected stream already knows its destination. Split off the payload
+// and retain the remaining bytes without draining or copying the buffer.
+pub(crate) fn next_stream_packet(
+    request: &UotRequest,
+    pending: &mut bytes::BytesMut,
+) -> Result<Option<(ProxyTarget, bytes::Bytes)>> {
+    if !request.is_connect {
+        return next_associate_packet(pending);
+    }
+    let Some(n) = connect_packet_len(pending)? else {
+        return Ok(None);
+    };
+    if pending.len() < n {
         return Ok(None);
     }
-    let address_offset = 1;
-    match packet[address_offset] {
-        0x01 => Ok(Some(address_offset + 7)),
-        0x04 => Ok(Some(address_offset + 19)),
-        0x03 => {
-            if packet.len() < address_offset + 2 {
-                return Ok(None);
-            }
-            Ok(Some(
-                address_offset + 2 + packet[address_offset + 1] as usize + 2,
-            ))
-        }
-        other => bail!("unsupported UOT request address type: {other}"),
-    }
+    Ok(Some((
+        request.destination.clone(),
+        pending.split_to(n).freeze().slice(2..),
+    )))
 }
 
 fn connect_packet_len(packet: &[u8]) -> Result<Option<usize>> {

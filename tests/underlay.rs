@@ -291,13 +291,15 @@ async fn exchange(socks: SocketAddr, sizes: &[usize]) -> Result<Vec<f64>> {
     Ok(samples)
 }
 
+const UDP_SIZES: [usize; 6] = [1, 64, 512, 1200, 1401, 4096];
+
 async fn datagrams(socks: SocketAddr) -> Result<()> {
     let echo = UdpSocket::bind(LOCAL).await?;
     let addr = echo.local_addr()?;
     let assoc = aerion::socks::udp_associate(socks).await?;
     assoc.udp.connect(assoc.bind).await?;
     let mut buffer = vec![0; 65536];
-    for n in [1, 64, 512, 1200, 1401, 4096] {
+    for n in UDP_SIZES {
         let bytes = vec![n as u8; n];
         let packet = aerion::uot::encode_socks_udp_packet(&ProxyTarget::Ip(addr), &bytes)?;
         assoc.udp.send(&packet).await?;
@@ -397,6 +399,74 @@ async fn network_matrix() -> Result<()> {
         })
         .await
         .with_context(|| format!("{profile} {link:?} timeout"))??;
+    }
+    Ok(())
+}
+
+// Snapshot both ends independently. Framing, padding and retransmissions
+// must never be charged to either user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payload_accounting_and_concurrent_streams() -> Result<()> {
+    for link in LINKS {
+        timeout(Duration::from_secs(45), async {
+            let f = Fixture::start(link, Reference::Neither).await?;
+            let sizes = [
+                1, 511, 1400, 16383, 16384, 16385, 32767, 32768, 32769, 65534, 65535, 65536, 262145,
+            ];
+            exchange(f.socks, &sizes).await?;
+            parallel_streams(f.socks).await?;
+            datagrams(f.socks).await?;
+            let parallel: usize = (0..4).map(|i| 1 + 1400 + i + 32768 + 17 * i).sum();
+            let expected =
+                (sizes.iter().sum::<usize>() + UDP_SIZES.iter().sum::<usize>() + parallel) as u64;
+            for (side, core) in [("client", &f.client), ("server", &f.server)] {
+                let totals = core.snapshot().await;
+                ensure!(totals.len() == 1, "{side} users");
+                let row = &totals[0];
+                ensure!(
+                    (row.upload_bytes, row.download_bytes) == (expected, expected),
+                    "{link:?} {side} expected {expected}, up {} down {}",
+                    row.upload_bytes,
+                    row.download_bytes
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .with_context(|| format!("{link:?} concurrent transfers timed out"))??;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revocation_closes_idle_tcp_and_udp_in_both_directions() -> Result<()> {
+    for link in LINKS {
+        for client in [true, false] {
+            timeout(Duration::from_secs(10), async {
+                let f = Fixture::start(link, Reference::Neither).await?;
+                let target = TcpListener::bind(LOCAL).await?;
+                let mut local =
+                    aerion::socks::connect_tcp(f.socks, &ProxyTarget::Ip(target.local_addr()?))
+                        .await?;
+                let (mut remote, _) = target.accept().await?;
+                let mut udp = aerion::socks::udp_associate(f.socks).await?;
+                if client {
+                    f.client.cancel_all_sessions();
+                } else {
+                    f.server.cancel_all_sessions();
+                }
+                for stream in [&mut local, &mut remote, &mut udp.control] {
+                    let mut byte = [0];
+                    ensure!(
+                        stream.read(&mut byte).await? == 0,
+                        "unexpected data after revocation"
+                    );
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .with_context(|| format!("idle {link:?} cancellation client={client}"))??;
+        }
     }
     Ok(())
 }

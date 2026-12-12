@@ -121,3 +121,76 @@ async fn reused_sessions_reclaim_streams_and_cancelled_open_cannot_be_reused() -
     target_task.abort();
     result
 }
+
+#[tokio::test]
+async fn pre_ack_data_is_ordered_bounded_and_does_not_mask_errors() -> Result<()> {
+    let v2 = AtomicBool::new(true);
+    let (tx, mut events) = mpsc::channel(40);
+    for byte in [1, 2, 3] {
+        tx.send(StreamEvent::Payload(vec![byte])).await.unwrap();
+    }
+    tx.send(StreamEvent::SynAck(vec![])).await.unwrap();
+    assert_eq!(
+        await_stream_open(&mut events, &v2).await?,
+        VecDeque::from([vec![1], vec![2], vec![3]])
+    );
+    tx.send(StreamEvent::Payload(vec![4])).await.unwrap();
+    tx.send(StreamEvent::SynAck(b"refused".to_vec()))
+        .await
+        .unwrap();
+    assert!(
+        await_stream_open(&mut events, &v2)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("refused")
+    );
+    tx.send(StreamEvent::Payload(vec![5])).await.unwrap();
+    assert_eq!(
+        await_stream_open(&mut events, &AtomicBool::new(false)).await?,
+        VecDeque::from([vec![5]])
+    );
+    for _ in 0..33 {
+        tx.send(StreamEvent::Payload(vec![1])).await.unwrap();
+    }
+    drop(tx);
+    assert!(
+        await_stream_open(&mut events, &v2)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("limit")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_interrupted_frame_writes_poison_a_session() -> Result<()> {
+    let (output, mut input) = tokio::io::duplex(4);
+    let writer = Mutex::new(PaddedFrameWriter::new(
+        output,
+        PaddingScheme::from_text("stop=1")?,
+    ));
+    let abort = TaskAbort::new();
+    let held = writer.lock().await;
+    assert!(
+        timeout(
+            Duration::from_millis(20),
+            write_stream_payload(&writer, &abort, 1, b"hello")
+        )
+        .await
+        .is_err()
+    );
+    assert!(!abort.is_triggered());
+    drop(held);
+    // The duplex writer cannot fit the header. Observe the first four bytes
+    // before cancelling, so this test cannot pass on a never-polled future.
+    let mut prefix = [0; 4];
+    tokio::select! {
+        result=write_stream_payload(&writer,&abort,1,b"hello")=>panic!("unexpected completion {result:?}"),
+        result=input.read_exact(&mut prefix)=>{result?;}
+    }
+    assert_eq!(prefix, [CMD_PSH, 0, 0, 0]);
+    assert!(abort.is_triggered());
+    Ok(())
+}
