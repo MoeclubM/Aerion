@@ -174,6 +174,7 @@ pub async fn run_server_listener_with_core(
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept Aerion client")?;
+        let _ = stream.set_nodelay(true);
         let acceptor = acceptor.clone();
         let padding = padding.clone();
         let core = core.clone();

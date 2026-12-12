@@ -14,7 +14,7 @@ on:
       performance_suite:
         description: Benchmark suite to compare
         type: choice
-        options: [codecs, transport, anytls, sudoku, authentication]
+        options: [codecs, transport, anytls, sudoku, authentication, network]
         default: codecs
 
 
@@ -179,7 +179,7 @@ jobs:
 
   protocol-performance:
     name: Protocol performance comparison
-    if: github.event_name == 'workflow_dispatch' && inputs.performance_base != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.performance_base != '' && inputs.performance_suite != 'network'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -196,4 +196,31 @@ jobs:
         if: always()
         with:
           name: protocol-performance
+          path: performance-results/
+
+  network-performance:
+    name: AnyTLS and Mieru network comparison
+    if: github.event_name == 'workflow_dispatch' && inputs.performance_base != '' && inputs.performance_suite == 'network'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.performance_base }}
+          path: .performance-baseline
+          persist-credentials: false
+      - name: Compare release binaries in isolated network namespaces
+        run: |
+          sudo apt-get install -y iproute2
+          sudo modprobe sch_netem
+          python3 .github/scripts/network_performance.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: network-performance
           path: performance-results/

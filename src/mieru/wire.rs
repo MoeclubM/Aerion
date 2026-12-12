@@ -266,65 +266,56 @@ async fn read_mieru_payload<R>(
 where
     R: AsyncRead + Unpin,
 {
-    match metadata {
-        MieruMetadata::Session(metadata) => {
-            let mut payload = Vec::new();
-            if metadata.payload_len > 0 {
-                let mut encrypted_payload =
-                    vec![0u8; metadata.payload_len as usize + AEAD_OVERHEAD];
-                reader
-                    .read_exact(&mut encrypted_payload)
-                    .await
-                    .context("read Mieru session payload")?;
-                cipher.decrypt_in_place(&mut encrypted_payload)?;
-                payload = encrypted_payload;
-            }
-            if metadata.suffix_len > 0 {
-                let mut padding = vec![0u8; metadata.suffix_len as usize];
-                reader
-                    .read_exact(&mut padding)
-                    .await
-                    .context("read Mieru session suffix padding")?;
-            }
-            Ok(payload)
-        }
-        MieruMetadata::DataAck(metadata) => {
-            if metadata.prefix_len > 0 {
-                let mut padding = vec![0u8; metadata.prefix_len as usize];
-                reader
-                    .read_exact(&mut padding)
-                    .await
-                    .context("read Mieru data prefix padding")?;
-            }
-            let mut payload = Vec::new();
-            if metadata.payload_len > 0 {
-                let mut encrypted_payload =
-                    vec![0u8; metadata.payload_len as usize + AEAD_OVERHEAD];
-                reader
-                    .read_exact(&mut encrypted_payload)
-                    .await
-                    .context("read Mieru data payload")?;
-                cipher.decrypt_in_place(&mut encrypted_payload)?;
-                payload = encrypted_payload;
-            }
-            if metadata.suffix_len > 0 {
-                let mut padding = vec![0u8; metadata.suffix_len as usize];
-                reader
-                    .read_exact(&mut padding)
-                    .await
-                    .context("read Mieru data suffix padding")?;
-            }
-            Ok(payload)
-        }
+    let (prefix, len, suffix) = match metadata {
+        MieruMetadata::Session(m) => (0, m.payload_len, m.suffix_len),
+        MieruMetadata::DataAck(m) => (m.prefix_len, m.payload_len, m.suffix_len),
+    };
+    // Both padding lengths are u8. Reuse a fixed scratch buffer for both.
+    let mut padding = [0u8; u8::MAX as usize];
+    if prefix > 0 {
+        reader
+            .read_exact(&mut padding[..prefix as usize])
+            .await
+            .context("read Mieru prefix padding")?;
     }
+    let mut payload = Vec::new();
+    if len > 0 {
+        payload.resize(len as usize + AEAD_OVERHEAD, 0);
+        reader
+            .read_exact(&mut payload)
+            .await
+            .context("read Mieru encrypted payload")?;
+        cipher.decrypt_in_place(&mut payload)?;
+    }
+    if suffix > 0 {
+        reader
+            .read_exact(&mut padding[..suffix as usize])
+            .await
+            .context("read Mieru suffix padding")?;
+    }
+    Ok(payload)
 }
 
+#[cfg(test)]
 pub(super) fn encode_mieru_packet_segment(
     cipher: &mut MieruCipher,
-    mut segment: MieruSegment,
+    segment: MieruSegment,
     mtu: usize,
     traffic_pattern: Option<&MieruTrafficPattern>,
 ) -> Result<Vec<u8>> {
+    let mut packet = Vec::new();
+    encode_packet_into(cipher, &segment, mtu, traffic_pattern, &mut packet)?;
+    Ok(packet)
+}
+
+pub(super) fn encode_packet_into(
+    cipher: &mut MieruCipher,
+    segment: &MieruSegment,
+    mtu: usize,
+    traffic_pattern: Option<&MieruTrafficPattern>,
+    packet: &mut Vec<u8>,
+) -> Result<()> {
+    let mut metadata = segment.metadata.clone();
     let payload_wire_len = if segment.payload.is_empty() {
         0
     } else {
@@ -346,7 +337,7 @@ pub(super) fn encode_mieru_packet_segment(
     let available_padding = mtu - PACKET_METADATA_LEN - payload_wire_len;
     let prefix_padding;
     let suffix_padding;
-    match &mut segment.metadata {
+    match &mut metadata {
         MieruMetadata::Session(metadata) => {
             ensure!(
                 segment.payload.len() <= u16::MAX as usize,
@@ -370,17 +361,19 @@ pub(super) fn encode_mieru_packet_segment(
             metadata.suffix_len = suffix_padding.len() as u8;
         }
     }
-    let encrypted_metadata = cipher.encrypt(&segment.metadata.marshal()?)?;
+    packet.clear();
+    packet.reserve(
+        PACKET_METADATA_LEN + payload_wire_len + prefix_padding.len() + suffix_padding.len(),
+    );
+    cipher.encrypt_into(&metadata.marshal()?, packet)?;
     ensure!(
-        encrypted_metadata.len() == PACKET_METADATA_LEN,
+        packet.len() == PACKET_METADATA_LEN,
         "invalid Mieru encrypted packet metadata length"
     );
-    let nonce: [u8; NONCE_LEN] = encrypted_metadata[..NONCE_LEN].try_into()?;
-    let mut packet = encrypted_metadata;
+    let nonce: [u8; NONCE_LEN] = packet[..NONCE_LEN].try_into()?;
     packet.extend_from_slice(&prefix_padding);
     if !segment.payload.is_empty() {
-        let encrypted_payload = cipher.encrypt_with_nonce(&segment.payload, &nonce)?;
-        packet.extend_from_slice(&encrypted_payload);
+        cipher.append_with_nonce(&segment.payload, &nonce, packet)?;
     }
     packet.extend_from_slice(&suffix_padding);
     ensure!(
@@ -389,7 +382,7 @@ pub(super) fn encode_mieru_packet_segment(
         packet.len(),
         mtu
     );
-    Ok(packet)
+    Ok(())
 }
 
 pub(super) fn decode_mieru_packet_segment(

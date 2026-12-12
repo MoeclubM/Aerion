@@ -65,11 +65,12 @@ enum Reference {
 impl Fixture {
     async fn start(link: Link, reference: Reference) -> Result<Self> {
         aerion::tls::init_crypto();
-        let proxy_ip = if reference == Reference::Neither {
-            "127.0.0.2:0"
-        } else {
-            LOCAL
-        };
+        let proxy_ip =
+            if reference == Reference::Neither && std::env::var_os("NETWORK_PROFILE").is_some() {
+                "127.0.0.2:0"
+            } else {
+                LOCAL
+            };
         let listener = TcpListener::bind(LOCAL).await?;
         let socks = listener.local_addr()?;
         let mut fixture = Self {
@@ -344,5 +345,58 @@ async fn reference_interop() -> Result<()> {
         }
     }
     ensure!(failures.is_empty(), "failed cases {failures:?}");
+    Ok(())
+}
+
+async fn parallel_streams(socks: SocketAddr) -> Result<()> {
+    let mut jobs = JoinSet::new();
+    for i in 0..4 {
+        jobs.spawn(async move { exchange(socks, &[1, 1400 + i, 32768 + 17 * i]).await });
+    }
+    while let Some(job) = jobs.join_next().await {
+        job??;
+    }
+    Ok(())
+}
+
+// Only the proxy endpoint uses 127.0.0.2. The application and echo target
+// stay outside both netem queues. Every measurement checks the echoed bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated network namespace with the CI traffic controls"]
+async fn network_matrix() -> Result<()> {
+    let profile = std::env::var("NETWORK_PROFILE")?;
+    let bulk = match profile.as_str() {
+        "local" => 8 * 1024 * 1024,
+        "wan" => 1024 * 1024,
+        "mobile" | "narrow" => 256 * 1024,
+        _ => anyhow::bail!("unknown profile {profile}"),
+    };
+    for link in LINKS {
+        timeout(Duration::from_secs(100), async {
+            let f = Fixture::start(link, Reference::Neither).await?;
+            let mut sizes = vec![1];
+            sizes.extend([64; 20]);
+            sizes.extend([512, 1400, 4096, 16384, 32768, 65535, 131073, bulk]);
+            let elapsed = exchange(f.socks, &sizes)
+                .await
+                .context("sized TCP transfers")?;
+            let mut small = elapsed[1..21].to_vec();
+            small.sort_by(f64::total_cmp);
+            let mbps = (bulk as f64 * 8.) / (elapsed.last().unwrap() * 1000.);
+            let started = Instant::now();
+            parallel_streams(f.socks).await.context("parallel TCP")?;
+            let parallel_ms = started.elapsed().as_secs_f64() * 1000.;
+            datagrams(f.socks).await.context("SOCKS UDP")?;
+            println!("SAMPLES {profile} {link:?} bytes={sizes:?} ms={elapsed:?}");
+            println!(
+                "NETWORK {profile} {link:?} {:.6} {:.6} {mbps:.6} {parallel_ms:.6}",
+                (small[9] + small[10]) / 2.,
+                small[18]
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .with_context(|| format!("{profile} {link:?} timeout"))??;
+    }
     Ok(())
 }

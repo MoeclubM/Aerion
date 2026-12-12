@@ -84,6 +84,7 @@ impl MieruCipher {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         let mut sealed = Vec::with_capacity(NONCE_LEN + plaintext.len() + AEAD_OVERHEAD);
         self.encrypt_into(plaintext, &mut sealed)?;
@@ -171,6 +172,25 @@ impl MieruCipher {
         Ok(())
     }
 
+    // Append in place to the socket's reusable packet buffer. The metadata
+    // has already supplied the explicit nonce for this datagram.
+    pub(super) fn append_with_nonce(
+        &self,
+        plaintext: &[u8],
+        nonce: &[u8; NONCE_LEN],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let start = out.len();
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(XNonce::from_slice(nonce), &[], &mut out[start..])
+            .map_err(|_| anyhow::anyhow!("Mieru XChaCha20-Poly1305 encrypt failed"))?;
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn encrypt_with_nonce(&self, plaintext: &[u8], nonce: &[u8]) -> Result<Vec<u8>> {
         ensure!(nonce.len() == NONCE_LEN, "invalid Mieru nonce length");
         self.cipher

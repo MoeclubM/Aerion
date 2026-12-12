@@ -12,10 +12,10 @@ import subprocess
 import tempfile
 
 
-def build(root, destination, target):
+def build(root, destination, target, test_args=("--lib",)):
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     output = subprocess.run(
-        ["cargo", "test", "--locked", "--release", "--no-default-features", "--lib",
+        ["cargo", "test", "--locked", "--release", "--no-default-features", *test_args,
          "--no-run", "--message-format=json"],
         cwd=root, env=env, text=True, stdout=subprocess.PIPE,
     )

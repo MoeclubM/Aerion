@@ -54,6 +54,7 @@ pub struct PaddedFrameWriter<W> {
     padding: PaddingScheme,
     packet_counter: u32,
     send_padding: bool,
+    frame: Vec<u8>,
 }
 
 impl<W> PaddedFrameWriter<W>
@@ -66,6 +67,7 @@ where
             padding,
             packet_counter: 0,
             send_padding: true,
+            frame: Vec::new(),
         }
     }
 
@@ -121,10 +123,13 @@ where
             }
             return Ok(());
         }
-        let frame = encode_frame(cmd, stream_id, payload);
-        self.write_packet(&frame, flush)
-            .await
-            .context("write Aerion frame")
+        // Retain one allocation per TLS writer across control and data frames.
+        self.frame.clear();
+        self.frame.reserve(FRAME_HEADER_LEN + payload.len());
+        self.frame
+            .extend_from_slice(&frame_header(cmd, stream_id, payload.len()));
+        self.frame.extend_from_slice(payload);
+        self.write_packet(flush).await.context("write Aerion frame")
     }
 
     pub async fn write_payload_chunks(&mut self, stream_id: u32, payload: &[u8]) -> Result<()> {
@@ -149,66 +154,62 @@ where
         Ok(())
     }
 
-    async fn write_packet(&mut self, mut payload: &[u8], flush: bool) -> Result<()> {
+    async fn write_packet(&mut self, flush: bool) -> Result<()> {
+        let mut offset = 0;
         if self.send_padding {
             self.packet_counter = self.packet_counter.saturating_add(1);
             let packet = self.packet_counter;
             if packet < self.padding.stop() {
                 for size in self.padding.record_payload_sizes(packet)? {
+                    let remaining = self.frame.len() - offset;
                     if size == PADDING_CHECKPOINT {
-                        if payload.is_empty() {
+                        if remaining == 0 {
                             break;
                         }
                         continue;
                     }
                     let size = size as usize;
-                    if payload.len() > size {
-                        self.inner
-                            .write_all(&payload[..size])
-                            .await
-                            .context("write padded payload chunk")?;
-                        payload = &payload[size..];
-                    } else if !payload.is_empty() {
-                        if size > payload.len() + FRAME_HEADER_LEN {
-                            let padding_len = size - payload.len() - FRAME_HEADER_LEN;
-                            let padding_frame = encode_frame(CMD_WASTE, 0, &vec![0u8; padding_len]);
-                            let mut packet =
-                                Vec::with_capacity(payload.len() + padding_frame.len());
-                            packet.extend_from_slice(payload);
-                            packet.extend_from_slice(&padding_frame);
-                            self.inner
-                                .write_all(&packet)
-                                .await
-                                .context("write padded payload")?;
-                        } else {
-                            self.inner
-                                .write_all(payload)
-                                .await
-                                .context("write payload")?;
-                        }
-                        payload = &[];
+                    let end = if remaining > size {
+                        offset + size
                     } else {
-                        let padding_frame = encode_frame(CMD_WASTE, 0, &vec![0u8; size]);
-                        self.inner
-                            .write_all(&padding_frame)
-                            .await
-                            .context("write padding frame")?;
-                    }
-                }
-                if payload.is_empty() {
-                    if flush {
-                        self.inner.flush().await.context("flush padded packet")?;
-                    }
-                    return Ok(());
+                        // A standalone WASTE record specifies its payload size.
+                        // A trailing WASTE in a data record includes the header.
+                        let padding = if remaining == 0 {
+                            size
+                        } else {
+                            size.saturating_sub(remaining + FRAME_HEADER_LEN)
+                        };
+                        if padding > 0 {
+                            ensure!(
+                                padding <= MAX_FRAME_PAYLOAD_LEN,
+                                "AnyTLS padding frame too large"
+                            );
+                            if remaining == 0 {
+                                self.frame.clear();
+                                offset = 0;
+                            }
+                            self.frame
+                                .extend_from_slice(&frame_header(CMD_WASTE, 0, padding));
+                            self.frame.resize(self.frame.len() + padding, 0);
+                        }
+                        self.frame.len()
+                    };
+                    self.inner
+                        .write_all(&self.frame[offset..end])
+                        .await
+                        .context("write padded payload")?;
+                    offset = end;
                 }
             } else {
                 self.send_padding = false;
             }
         }
-        self.inner
-            .write_all(payload)
-            .await
-            .context("write payload")?;
+        if offset < self.frame.len() {
+            self.inner
+                .write_all(&self.frame[offset..])
+                .await
+                .context("write payload")?;
+        }
         if flush {
             self.inner.flush().await.context("flush packet")?;
         }
@@ -306,6 +307,16 @@ where
     );
     if payload.len() >= VECTORED_FRAME_MIN_PAYLOAD && writer.is_write_vectored() {
         write_vectored_frame_bytes(writer, cmd, stream_id, payload).await?;
+    } else if payload.len() <= 512 {
+        // Keep short replies and heartbeats in one TLS write with no heap allocation.
+        let mut frame = [0u8; FRAME_HEADER_LEN + 512];
+        let len = FRAME_HEADER_LEN + payload.len();
+        frame[..FRAME_HEADER_LEN].copy_from_slice(&frame_header(cmd, stream_id, payload.len()));
+        frame[FRAME_HEADER_LEN..len].copy_from_slice(payload);
+        writer
+            .write_all(&frame[..len])
+            .await
+            .context("write Aerion frame")?;
     } else {
         let frame = encode_frame(cmd, stream_id, payload);
         writer
@@ -325,10 +336,7 @@ async fn write_vectored_frame_bytes<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let mut header = [0u8; FRAME_HEADER_LEN];
-    header[0] = cmd;
-    header[1..5].copy_from_slice(&stream_id.to_be_bytes());
-    header[5..].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    let header = frame_header(cmd, stream_id, payload.len());
     crate::io_util::write_frame_parts(writer, &header, payload)
         .await
         .context("write Aerion frame")
@@ -360,11 +368,17 @@ pub fn parse_settings(bytes: &[u8]) -> std::collections::HashMap<String, String>
         .collect()
 }
 
+fn frame_header(cmd: u8, stream_id: u32, len: usize) -> [u8; FRAME_HEADER_LEN] {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    header[0] = cmd;
+    header[1..5].copy_from_slice(&stream_id.to_be_bytes());
+    header[5..].copy_from_slice(&(len as u16).to_be_bytes());
+    header
+}
+
 fn encode_frame(cmd: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-    frame.push(cmd);
-    frame.extend_from_slice(&stream_id.to_be_bytes());
-    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&frame_header(cmd, stream_id, payload.len()));
     frame.extend_from_slice(payload);
     frame
 }

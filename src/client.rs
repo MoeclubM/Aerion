@@ -84,6 +84,7 @@ pub async fn run_client_listener(
                 return Err(error).context("accept SOCKS client");
             }
         };
+        let _ = stream.set_nodelay(true);
         let shared = shared.clone();
         let config = shared.config.clone();
         let core = core.clone();
