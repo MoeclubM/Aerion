@@ -424,19 +424,25 @@ async fn network_matrix() -> Result<()> {
             let mut sizes = vec![1];
             sizes.extend([64; 20]);
             sizes.extend([512, 1400, 4096, 16384, 32768, 65535, 131073, bulk]);
+            // Keep the first bulk sample comparable with earlier runs. Longer
+            // repeats on this same connection include recovery stalls after loss.
+            let steady_start=sizes.len();
+            let block=if profile=="mobile"{1024*1024}else{bulk};
+            sizes.extend([block;3]);
             let elapsed = exchange(f.socks, &sizes)
                 .await
                 .context("sized TCP transfers")?;
             let mut small = elapsed[1..21].to_vec();
             small.sort_by(f64::total_cmp);
-            let mbps = (bulk as f64 * 8.) / (elapsed.last().unwrap() * 1000.);
+            let mbps = (bulk as f64 * 8.) / (elapsed[steady_start-1] * 1000.);
+            let steady_mbps=(block as f64*3.*8.) / (elapsed[steady_start..].iter().sum::<f64>()*1000.);
             let started = Instant::now();
             parallel_streams(f.socks).await.context("parallel TCP")?;
             let parallel_ms = started.elapsed().as_secs_f64() * 1000.;
             datagrams(f.socks).await.context("SOCKS UDP")?;
             println!("SAMPLES {profile} {link:?} bytes={sizes:?} ms={elapsed:?}");
             println!(
-                "NETWORK {profile} {link:?} {:.6} {:.6} {mbps:.6} {parallel_ms:.6}",
+                "NETWORK {profile} {link:?} {:.6} {:.6} {mbps:.6} {parallel_ms:.6} {steady_mbps:.6}",
                 (small[9] + small[10]) / 2.,
                 small[18]
             );

@@ -50,7 +50,7 @@ def measure(binary, profile, log):
         if line.startswith(f"NETWORK {profile} "):
             _, _, link, *metrics = line.split()
             rows[link] = list(map(float, metrics))
-    if set(rows) != {"AnyTls", "MieruTcp", "MieruUdp"} or any(len(r) != 4 for r in rows.values()):
+    if set(rows) != {"AnyTls", "MieruTcp", "MieruUdp"} or any(len(r) != 5 for r in rows.values()):
         raise RuntimeError("Missing network samples")
     return rows
 
@@ -63,8 +63,8 @@ def main():
     shutil.copy2(current / "tests/underlay.rs", baseline / "tests/underlay.rs")
     lines = ["## AnyTLS and Mieru", "",
              "Median of three runs, baseline → candidate. Payload goodput counts echoed bytes once.",
-             "", "| Profile | Link | 64 B p50 ms | 64 B p95 ms | Bulk Mbit/s | 4 streams ms |",
-             "|---|---|---:|---:|---:|---:|"]
+             "", "| Profile | Link | 64 B p50 ms | 64 B p95 ms | Bulk Mbit/s | 4 streams ms | Repeated Mbit/s |",
+             "|---|---|---:|---:|---:|---:|---:|"]
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         hashes = set()
@@ -87,7 +87,7 @@ def main():
                     samples[name].append(measure(tmp / name, profile, log))
             for link in samples["base"][0]:
                 cells = [profile, link]
-                for i in range(4):
+                for i in range(5):
                     pair = [statistics.median(run[link][i] for run in samples[key])
                             for key in ("base", "head")]
                     cells.append(f"{pair[0]:.3f} → {pair[1]:.3f}")

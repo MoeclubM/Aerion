@@ -862,7 +862,6 @@ pub async fn run_mieru_client_listener_with_core(
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept SOCKS client")?;
-        let _ = stream.set_nodelay(true);
         let shared = shared.clone();
         let core = core.clone();
         tokio::spawn(async move {
@@ -913,7 +912,6 @@ pub async fn run_mieru_server_listener_with_core(
         let (stream, peer) = crate::listener::accept_tcp(&listener)
             .await
             .context("accept Mieru client")?;
-        let _ = stream.set_nodelay(true);
         let users = users.clone();
         let core = core.clone();
         let mtu = config.mtu();
