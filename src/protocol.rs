@@ -21,7 +21,7 @@ const FRAME_HEADER_LEN: usize = 7;
 const VECTORED_FRAME_MIN_PAYLOAD: usize = 32 * 1024;
 const CLIENT_NAME: &str = "aerion/0.1.0";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ProxyTarget {
     Ip(SocketAddr),
     Domain(String, u16),

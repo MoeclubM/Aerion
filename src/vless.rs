@@ -1,6 +1,7 @@
 use crate::core::{CoreSession, ProxyCore, relay_bidirectional_counted};
 use crate::protocol::{ProxyTarget, parse_uuid, resolve_target_addr, target_name};
 use crate::tls::{ServerTlsAcceptor, ServerTlsMaterial, TlsEchServerKeys};
+use crate::udp_tunnel;
 use crate::{
     reality, reality_tls_client, socket_protect, socks, tls, uot, utls, vless_mux, vless_transport,
     vless_vision, vless_xudp,
@@ -13,7 +14,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Mutex;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use vless_transport::{VlessTransportConfig, VlessTransportKind};
 use vless_vision::{
@@ -297,90 +297,31 @@ async fn handle_vless_udp_associate_counted(
         return handle_vless_xudp_associate_counted(control, config, udp, user, session).await;
     }
 
-    let pool = Arc::new(VlessUdpSessionPool::new(config.clone(), user).await?);
-    let udp_loop = {
-        let udp = udp.clone();
-        let session = session.clone();
-        let pool = pool.clone();
+    let config = Arc::new(config);
+    udp_tunnel::associate(control, udp, session, move |replies, mut packets| {
+        let config = config.clone();
         async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
-            loop {
-                let (read, peer) = udp
-                    .recv_from(&mut buffer)
-                    .await
-                    .context("receive SOCKS UDP packet")?;
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
-                session.record_upload(payload.len()).await?;
-                let response = pool.roundtrip(&target, payload).await?;
-                session.record_download(response.len()).await?;
-                let packet = uot::encode_socks_udp_packet(&target, &response)?;
-                udp.send_to(&packet, peer)
-                    .await
-                    .with_context(|| format!("send SOCKS UDP response to {peer}"))?;
-            }
-        }
-    };
-
-    let control_closed = async {
-        let mut buffer = [0u8; 1];
-        loop {
-            if control
-                .read(&mut buffer)
-                .await
-                .context("read SOCKS UDP control connection")?
-                == 0
-            {
-                return Ok::<(), anyhow::Error>(());
-            }
-        }
-    };
-
-    tokio::select! {
-        result = udp_loop => result,
-        result = control_closed => result,
-    }
-}
-
-async fn vless_udp_roundtrip_on_stream<S>(server: &mut S, payload: &[u8]) -> Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    write_vless_udp_frame(server, payload).await?;
-    server.flush().await.context("flush VLESS UDP request")?;
-    read_vless_udp_frame(server)
-        .await?
-        .context("VLESS UDP response missing")
-}
-
-struct VlessUdpSessionPool {
-    config: VlessClientConfig,
-    user: [u8; 16],
-    sessions: Mutex<HashMap<String, BoxedVlessStream>>,
-}
-
-impl VlessUdpSessionPool {
-    async fn new(config: VlessClientConfig, user: [u8; 16]) -> Result<Self> {
-        Ok(Self {
-            config,
-            user,
-            sessions: Mutex::new(HashMap::new()),
-        })
-    }
-
-    async fn roundtrip(&self, target: &ProxyTarget, payload: &[u8]) -> Result<Vec<u8>> {
-        let key = target_name(target);
-        let mut sessions = self.sessions.lock().await;
-        if !sessions.contains_key(&key) {
-            let mut server = connect_vless_server(&self.config, None).await?;
-            write_vless_request(&mut server, &self.user, CMD_UDP, target, "").await?;
+            let mut server = connect_vless_server(&config, None).await?;
+            write_vless_request(&mut server, &user, CMD_UDP, &replies.target, "").await?;
             read_vless_response_header(&mut server).await?;
-            sessions.insert(key.clone(), server);
+            let (mut reader, mut writer) = tokio::io::split(server);
+            let send = async {
+                while let Some(data) = udp_tunnel::next_packet(&mut packets, &replies).await? {
+                    write_vless_udp_frame(&mut writer, &data).await?;
+                    writer.flush().await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let receive = async {
+                while let Some(data) = read_vless_udp_frame(&mut reader).await? {
+                    replies.send(&data).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::select! {r=send=>r,r=receive=>r}
         }
-        let server = sessions
-            .get_mut(&key)
-            .expect("VLESS UDP session pool entry exists");
-        vless_udp_roundtrip_on_stream(server, payload).await
-    }
+    })
+    .await
 }
 
 async fn handle_vless_xudp_associate_counted(
@@ -814,7 +755,7 @@ async fn relay_vision_client_counted(
     result
 }
 
-async fn relay_vless_udp<S>(mut stream: S, target: ProxyTarget, session: CoreSession) -> Result<()>
+async fn relay_vless_udp<S>(stream: S, target: ProxyTarget, session: CoreSession) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -829,20 +770,33 @@ where
     udp.connect(target_addr)
         .await
         .with_context(|| format!("connect VLESS UDP target {target_addr}"))?;
-    while let Some(payload) = read_vless_udp_frame(&mut stream).await? {
-        session.record_upload(payload.len()).await?;
-        udp.send(&payload)
-            .await
-            .with_context(|| format!("send VLESS UDP payload to {target_addr}"))?;
-        let mut buffer = vec![0u8; u16::MAX as usize];
-        let read = udp
-            .recv(&mut buffer)
-            .await
-            .context("receive VLESS UDP response")?;
-        session.record_download(read).await?;
-        write_vless_udp_frame(&mut stream, &buffer[..read]).await?;
+    // A target may send zero, one or many replies for each upload.
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let send = async {
+        while let Some(payload) = read_vless_udp_frame(&mut reader).await? {
+            session.record_upload(payload.len()).await?;
+            let n = udp.send(&payload).await.context("send VLESS UDP payload")?;
+            ensure!(n == payload.len(), "short VLESS UDP send");
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let receive = async {
+        let mut buffer = vec![0; u16::MAX as usize];
+        loop {
+            let n = udp
+                .recv(&mut buffer)
+                .await
+                .context("receive VLESS UDP response")?;
+            session.record_download(n).await?;
+            write_vless_udp_frame(&mut writer, &buffer[..n]).await?;
+            writer.flush().await?;
+        }
+    };
+    tokio::select! {
+        _=session.cancelled()=>bail!("core session cancelled"),
+        r=send=>r,
+        r=receive=>r,
     }
-    Ok(())
 }
 
 async fn write_vless_request<W>(
@@ -958,11 +912,13 @@ where
     R: AsyncRead + Unpin,
 {
     let mut length = [0u8; 2];
-    match reader.read_exact(&mut length).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error).context("read VLESS UDP frame length"),
+    if reader.read(&mut length[..1]).await? == 0 {
+        return Ok(None);
     }
+    reader
+        .read_exact(&mut length[1..])
+        .await
+        .context("truncated VLESS UDP length")?;
     let mut payload = vec![0u8; u16::from_be_bytes(length) as usize];
     reader
         .read_exact(&mut payload)

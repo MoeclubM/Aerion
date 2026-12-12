@@ -42,3 +42,38 @@ async fn request_roundtrip() -> Result<()> {
     assert_eq!(request.target, target);
     Ok(())
 }
+
+mod xray;
+
+#[tokio::test]
+async fn udp_does_not_require_one_reply_per_request() -> Result<()> {
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let target = ProxyTarget::Ip(udp.local_addr()?);
+    let (mut client, stream) = tokio::io::duplex(256);
+    let core = ProxyCore::from_credentials("secret", &[]);
+    let session = core.authenticate("secret").await?;
+    let relay = tokio::spawn(relay_vless_udp(stream, target, session));
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        write_vless_udp_frame(&mut client, b"first").await?;
+        write_vless_udp_frame(&mut client, b"second").await?;
+        let mut buf = [0; 32];
+        let (n, peer) = udp.recv_from(&mut buf).await?;
+        assert_eq!(&buf[..n], b"first");
+        let (n, same) = udp.recv_from(&mut buf).await?;
+        assert_eq!(same, peer);
+        assert_eq!(&buf[..n], b"second");
+        for data in [b"one", b"two", b"end"] {
+            udp.send_to(data, peer).await?;
+            assert_eq!(read_vless_udp_frame(&mut client).await?.unwrap(), data);
+        }
+        core.cancel_all_sessions();
+        assert!(relay.await?.is_err());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let stats = core.snapshot().await;
+    assert_eq!(stats[0].upload_bytes, 11);
+    assert_eq!(stats[0].download_bytes, 9);
+    assert!(read_vless_udp_frame(&mut &[0u8][..]).await.is_err());
+    Ok(())
+}

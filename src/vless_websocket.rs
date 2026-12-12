@@ -182,7 +182,13 @@ where
         // The socket remembers only the last writer's waker. Wake the
         // opposite half as well when either side finishes the shared write.
         if result.is_pending() {
-            *own = Some(cx.waker().clone());
+            // A short write can wake the same task hundreds of times.
+            // Retain its registration instead of cloning on every retry.
+            if let Some(waiter) = own {
+                waiter.clone_from(cx.waker());
+            } else {
+                *own = Some(cx.waker().clone());
+            }
         } else {
             *own = None;
             if let Some(waiter) = other.take() {

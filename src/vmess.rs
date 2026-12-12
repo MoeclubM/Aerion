@@ -2,6 +2,7 @@ use crate::core::{CoreSession, ProxyCore};
 use crate::protocol::{ProxyTarget, parse_uuid, resolve_target_addr, target_name};
 use crate::replay_cache::{ReplayCache, ReplayError};
 use crate::tls::{ServerTlsAcceptor, ServerTlsMaterial, TlsEchServerKeys};
+use crate::udp_tunnel;
 use crate::vless_transport::VlessTransportConfig;
 use crate::vmess_body::{BodyConfig, BodyReader, BodyWriter, RequestOptions, SecurityType};
 use crate::{socket_protect, socks, tls, uot, utls, vless_transport, vless_xudp};
@@ -18,7 +19,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::WriteHalf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
@@ -314,7 +314,7 @@ async fn handle_vmess_socks(
                 let _ = socks::write_reply(&mut local, socks::REPLY_COMMAND_NOT_SUPPORTED).await;
                 bail!("VMess UDP is disabled by client config");
             }
-            handle_vmess_udp_associate(local, config).await
+            handle_vmess_udp_associate(local, config, session).await
         }
     }
 }
@@ -558,6 +558,7 @@ async fn relay_vmess_tcp(
 async fn handle_vmess_udp_associate(
     mut control: TcpStream,
     config: VmessClientConfig,
+    session: CoreSession,
 ) -> Result<()> {
     let bind_ip = match control.local_addr()?.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -570,76 +571,23 @@ async fn handle_vmess_udp_associate(
     );
     socks::write_reply_with_bind(&mut control, 0x00, udp.local_addr()?).await?;
 
-    let peer = Arc::new(Mutex::new(None::<SocketAddr>));
-    let tunnels = Arc::new(Mutex::new(HashMap::<
-        String,
-        Arc<Mutex<BodyWriter<WriteHalf<VmessTransport>>>>,
-    >::new()));
     let user = parse_uuid(&config.user_id)?;
     match vmess_packet_encoding(&config.packet_encoding)? {
         VmessPacketEncoding::PacketAddr => {
-            return handle_vmess_packetaddr_associate(control, config, udp, user).await;
+            return handle_vmess_packetaddr_associate(control, config, udp, user, session).await;
         }
         VmessPacketEncoding::Xudp => {
-            return handle_vmess_xudp_associate(control, config, udp, user).await;
+            return handle_vmess_xudp_associate(control, config, udp, user, session).await;
         }
         VmessPacketEncoding::PerTarget => {}
     }
 
-    let udp_loop = {
-        let udp = udp.clone();
-        let peer = peer.clone();
-        let tunnels = tunnels.clone();
-        async move {
-            let mut buffer = vec![0u8; u16::MAX as usize + 32];
-            loop {
-                let (read, next_peer) = udp
-                    .recv_from(&mut buffer)
-                    .await
-                    .context("receive SOCKS UDP packet")?;
-                *peer.lock().await = Some(next_peer);
-                let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
-                let key = target_name(&target);
-                let writer = if let Some(writer) = tunnels.lock().await.get(&key).cloned() {
-                    writer
-                } else {
-                    let writer = open_vmess_udp_tunnel(
-                        &config,
-                        user,
-                        target.clone(),
-                        udp.clone(),
-                        peer.clone(),
-                    )
-                    .await?;
-                    tunnels.lock().await.insert(key, writer.clone());
-                    writer
-                };
-                writer
-                    .lock()
-                    .await
-                    .write_packet_plain(payload)
-                    .await
-                    .context("write VMess UDP packet")?;
-            }
-        }
-    };
-    let control_closed = async {
-        let mut buffer = [0u8; 1];
-        loop {
-            if control
-                .read(&mut buffer)
-                .await
-                .context("read SOCKS UDP control connection")?
-                == 0
-            {
-                return Ok::<(), anyhow::Error>(());
-            }
-        }
-    };
-    tokio::select! {
-        result = control_closed => result,
-        result = udp_loop => result,
-    }
+    let config = Arc::new(config);
+    udp_tunnel::associate(control, udp, session, move |replies, packets| {
+        let config = config.clone();
+        async move { run_vmess_udp_tunnel(&config, user, replies, packets).await }
+    })
+    .await
 }
 
 async fn handle_vmess_packetaddr_associate(
@@ -647,6 +595,7 @@ async fn handle_vmess_packetaddr_associate(
     config: VmessClientConfig,
     udp: Arc<UdpSocket>,
     user: [u8; 16],
+    session: CoreSession,
 ) -> Result<()> {
     let mut server = connect_vmess_transport(&config).await?;
     let security = SecurityType::from_name(&config.security)?;
@@ -675,10 +624,11 @@ async fn handle_vmess_packetaddr_associate(
     )?;
     let (reader, writer) = tokio::io::split(server);
     let mut reader = BodyReader::new(reader, response_config);
-    let writer = Arc::new(Mutex::new(BodyWriter::new(writer, request_config)));
+    let mut writer = BodyWriter::new(writer, request_config);
     let peer = Arc::new(Mutex::new(None::<SocketAddr>));
 
     let udp_to_vmess = {
+        let session = session.clone();
         let udp = udp.clone();
         let peer = peer.clone();
         async move {
@@ -690,10 +640,9 @@ async fn handle_vmess_packetaddr_associate(
                     .context("receive SOCKS UDP packet")?;
                 *peer.lock().await = Some(next_peer);
                 let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                session.record_upload(payload.len()).await?;
                 let packet = encode_vmess_packetaddr_packet(&target, payload)?;
                 writer
-                    .lock()
-                    .await
                     .write_packet_plain(&packet)
                     .await
                     .context("write VMess packetaddr packet")?;
@@ -701,6 +650,7 @@ async fn handle_vmess_packetaddr_associate(
         }
     };
     let vmess_to_udp = {
+        let session = session.clone();
         let udp = udp.clone();
         async move {
             loop {
@@ -708,6 +658,7 @@ async fn handle_vmess_packetaddr_associate(
                     return Ok::<(), anyhow::Error>(());
                 };
                 let (source, payload) = decode_vmess_packetaddr_packet(&packet)?;
+                session.record_download(payload.len()).await?;
                 let response = uot::encode_socks_udp_packet(&source, payload)?;
                 let peer = (*peer.lock().await).context("SOCKS UDP peer is not known yet")?;
                 udp.send_to(&response, peer)
@@ -730,6 +681,7 @@ async fn handle_vmess_packetaddr_associate(
         }
     };
     tokio::select! {
+        _ = session.cancelled() => bail!("core session cancelled"),
         result = control_closed => result,
         result = udp_to_vmess => result,
         result = vmess_to_udp => result,
@@ -741,6 +693,7 @@ async fn handle_vmess_xudp_associate(
     config: VmessClientConfig,
     udp: Arc<UdpSocket>,
     user: [u8; 16],
+    session: CoreSession,
 ) -> Result<()> {
     let mut server = connect_vmess_transport(&config).await?;
     let security = SecurityType::from_name(&config.security)?;
@@ -773,6 +726,7 @@ async fn handle_vmess_xudp_associate(
     let peer = Arc::new(Mutex::new(None::<SocketAddr>));
 
     let udp_to_vmess = {
+        let session = session.clone();
         let udp = udp.clone();
         let peer = peer.clone();
         async move {
@@ -787,6 +741,7 @@ async fn handle_vmess_xudp_associate(
                     .context("receive SOCKS UDP packet")?;
                 *peer.lock().await = Some(next_peer);
                 let (target, payload) = uot::parse_socks_udp_packet(&buffer[..read])?;
+                session.record_upload(payload.len()).await?;
                 let packet =
                     vless_xudp::encode_client_packet(&target, payload, is_new, &global_id)?;
                 is_new = false;
@@ -798,6 +753,7 @@ async fn handle_vmess_xudp_associate(
         }
     };
     let vmess_to_udp = {
+        let session = session.clone();
         let udp = udp.clone();
         async move {
             let mut current_source = None;
@@ -810,6 +766,7 @@ async fn handle_vmess_xudp_associate(
                 else {
                     return Ok::<(), anyhow::Error>(());
                 };
+                session.record_download(payload.len()).await?;
                 let response = uot::encode_socks_udp_packet(&source, &payload)?;
                 let peer = (*peer.lock().await).context("SOCKS UDP peer is not known yet")?;
                 udp.send_to(&response, peer)
@@ -832,23 +789,24 @@ async fn handle_vmess_xudp_associate(
         }
     };
     tokio::select! {
+        _ = session.cancelled() => bail!("core session cancelled"),
         result = control_closed => result,
         result = udp_to_vmess => result,
         result = vmess_to_udp => result,
     }
 }
 
-async fn open_vmess_udp_tunnel(
+async fn run_vmess_udp_tunnel(
     config: &VmessClientConfig,
     user: [u8; 16],
-    target: ProxyTarget,
-    udp: Arc<UdpSocket>,
-    peer: Arc<Mutex<Option<SocketAddr>>>,
-) -> Result<Arc<Mutex<BodyWriter<WriteHalf<VmessTransport>>>>> {
+    replies: udp_tunnel::Replies,
+    mut packets: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    let target = &replies.target;
     let mut server = connect_vmess_transport(config).await?;
     let security = SecurityType::from_name(&config.security)?;
     let options = vmess_request_options(CMD_UDP, security);
-    let keys = write_vmess_request(&mut server, &user, CMD_UDP, &target, security, options).await?;
+    let keys = write_vmess_request(&mut server, &user, CMD_UDP, target, security, options).await?;
     read_vmess_response_header(&mut server, &keys).await?;
     let request_config = BodyConfig::new_request(
         keys.security,
@@ -863,33 +821,21 @@ async fn open_vmess_udp_tunnel(
         keys.request_body_iv,
     )?;
     let (reader, writer) = tokio::io::split(server);
-    let writer = Arc::new(Mutex::new(BodyWriter::new(writer, request_config)));
-    let source = target.clone();
-    tokio::spawn(async move {
-        let mut reader = BodyReader::new(reader, response_config);
-        loop {
-            let result = async {
-                let Some(payload) = reader.read_packet().await? else {
-                    return Ok::<(), anyhow::Error>(());
-                };
-                let peer = (*peer.lock().await).context("SOCKS UDP peer is not known yet")?;
-                let response = uot::encode_socks_udp_packet(&source, &payload)?;
-                udp.send_to(&response, peer)
-                    .await
-                    .with_context(|| format!("send VMess UDP response to {peer}"))?;
-                Ok(())
-            }
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(
-                    "VMess UDP tunnel {} failed: {error:?}",
-                    target_name(&source)
-                );
-                return;
-            }
+    let mut writer = BodyWriter::new(writer, request_config);
+    let mut reader = BodyReader::new(reader, response_config);
+    let send = async {
+        while let Some(data) = udp_tunnel::next_packet(&mut packets, &replies).await? {
+            writer.write_packet_plain(&data).await?;
         }
-    });
-    Ok(writer)
+        Ok::<_, anyhow::Error>(())
+    };
+    let receive = async {
+        while let Some(data) = reader.read_packet().await? {
+            replies.send(&data).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {r=send=>r,r=receive=>r}
 }
 
 async fn relay_vmess_udp(

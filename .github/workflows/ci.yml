@@ -27,6 +27,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test without optional server ECH
         run: cargo test --locked --no-default-features
+      - name: Verify XHTTP against Xray v26.11.9
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+          echo 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  /tmp/xray.zip' | sha256sum --check
+          unzip -o /tmp/xray.zip xray -d /tmp
+          chmod +x /tmp/xray
+          XRAY_BIN=/tmp/xray cargo test --locked --no-default-features --lib xray_split_interop -- --ignored --nocapture
   sudoku-interop:
     if: github.event_name != 'workflow_dispatch' || inputs.performance_base == ''
     name: Official Sudoku interoperability

@@ -33,6 +33,7 @@ pub mod trojan;
 pub mod tuic;
 pub mod tun;
 mod udp_fragments;
+mod udp_tunnel;
 pub mod uot;
 pub mod utls;
 pub mod vless;
