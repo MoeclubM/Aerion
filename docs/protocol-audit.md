@@ -6,7 +6,9 @@
 
 | 路径 | 已确认的行为与修正 | 验证范围 |
 | --- | --- | --- |
-| XHTTP | `vless_transport.rs` 原先直接拒绝分离上传。`vless_xhttp/sessions.rs` 按监听器关联 GET 和 POST，处理先到上传、重复序号、乱序、超时和断连。`upload.rs` 限制并发并复用空响应连接，不重放结果不确定的 POST。`stream-up` 的 POST 返回 200 后先断开时，继续接收 GET 尾部并校验终止块 | VLESS 与 Xray v26.11.9 在明文回环 TCP 上双向测试两种分离模式，每组校验 320,017 字节。Aerion 自身另测 TLS 和 VMess / Trojan |
+| XHTTP | `vless_transport.rs` 原先直接拒绝分离上传。`vless_xhttp/sessions.rs` 按监听器关联 GET 和 POST，处理先到上传、重复序号、乱序、超时和断连。`upload.rs` 限制并发并复用空响应连接，不重放结果不确定的 POST。`stream-up` 的 POST 返回 200 后先断开时，继续接收 GET 尾部并校验终止块 | VLESS 和 VMess 均通过 SOCKS 入口与 Xray v26.11.9 在明文回环 TCP 上双向测试两种分离模式，每组校验 320,017 字节。Aerion 自身另测 TLS 和 Trojan |
+| VLESS / VMess 首包 | 旧客户端在启动上传前等待响应头。[Xray 的 VLESS 入站](https://github.com/XTLS/Xray-core/blob/v26.11.9/proxy/vless/inbound/inbound.go) 调用 [SetFlushNext](https://github.com/XTLS/Xray-core/blob/v26.11.9/common/buf/writer.go)，[VMess 入站](https://github.com/XTLS/Xray-core/blob/v26.11.9/proxy/vmess/inbound/inbound.go) 在首个目标回包后才刷新。现在上行可先发数据，下行验证响应头后才交付负载。VMess 请求头从四次写合为一次 | 目标收满请求才响应，另测截断及错误版本 |
+| VLESS mux | `vless_mux.rs` 原先以 `yield_now` 等待注册，未保证先后顺序。现在显式通知，注册失败也释放任务。单 TCP 流只发一次结束帧，关联响应撤销，UDP 由 IPv4 单栈改为双栈 | 同一关联跨 IPv4 和 IPv6 回环、空闲撤销和单次结束帧 |
 | HTTP/2 与 gRPC | `vless_h2.rs` 过去将接收任务失败仅写入日志，读取方看到 EOF。现在读取方收到 HTTP 错误、非零 gRPC 状态及截断帧错误。发送使用 h2 流量控制，去掉额外的写管道和 gRPC 载荷复制 | 并发流、超过初始窗口的双向传输、错误尾部和不完整帧 |
 | WebSocket | `vless_websocket.rs` 原先忽略 Ping，首次发送复制整帧。现在复用发送缓冲，序列化 Pong 与数据，校验掩码方向、控制帧和连续分片 | 小缓冲背压、分片之间插入 Ping、双向掩码及错误帧 |
 | VLESS / VMess UDP | `vless.rs` 原先每次上传后等待一个响应。`vmess.rs` 旧接收任务在 EOF 时仅退出内层异步块。现在共享 `udp_tunnel.rs`，按 SOCKS 端点与目标隔离收发任务，每个关联最多 64 条隧道，每条排队 16 包，空闲 120 秒回收。队列满时仅丢弃受影响的数据报 | 无回应目的地、同一目标多回包、用户撤销、UDP 记账及 SOCKS 端到端 |
@@ -24,7 +26,7 @@
 | AnyTLS | 心跳保留正在读取的帧；撤销关闭控制连接；FIN 清理待开流；客户端完成流后立即回收注册项，取消开流或转发任务时关闭不可安全复用的会话；流 ID 耗尽不会回绕；监听停止后释放空闲会话池 | 多路复用流读写仍经过有界队列；不能假定各流完全独立 |
 | Hysteria2 | 数据报任务使用弱引用；最后一个客户端释放时关闭 QUIC；分片数量和总长度有上限，并定期回收 | Gecko / Brutal 及 masquerade 未实现 |
 | TUIC v5 | 分片锁不跨 DNS、限速或网络发送持有；与 HY2 共用有界重组器 | 官方对端互通仍需独立验证 |
-| VMess | 加密器和认证长度密钥按连接复用；读取使用栈上小缓冲和原地解密；TCP 与各服务端 UDP 转发响应空闲撤销；客户端 TCP 实际计账；请求与响应、两种 AEAD、填充及认证长度有回归覆盖 | 官方对端互通与长连接边界仍需独立验证 |
+| VMess | 加密器和认证长度密钥按连接复用；读取使用栈上小缓冲和原地解密；TCP 与各服务端 UDP 转发响应空闲撤销；客户端 TCP 实际计账；请求与响应、两种 AEAD、填充及认证长度有回归覆盖 | Xray 互通覆盖 AES-128-GCM 和两种分离上传，其他组合与长连接边界仍需独立验证 |
 | Shadowsocks | 畸形或未授权 UDP 包不再终止监听；接收缓冲复用；回包统一 IPv4 映射地址；TCP 与 UDP 监听任务生命周期绑定；客户端 TCP 实际计账并使用公共转发 | TCP 多用户记账缺少依赖库暴露的认证用户身份，当前显式拒绝；SIP003 插件未实现 |
 | Naive | TCP 与 H3 监听互相监督，子监听失败向调用方返回，父任务结束时取消子监听；三种 HTTP TCP 转发均响应空闲撤销并关闭两侧写半部；客户端 TCP / UDP 实际计账；UDP 对端更新不会打断分帧读取；H3 请求发送器保留至隧道结束，避免库提前关闭连接；连接驱动与有上限的 UDP 子任务随隧道释放 | 协议测试覆盖不等于 Chromium/naiveproxy 官方互通证明 |
 | VLESS / Vision / REALITY | 复用修正后的公共 TCP 转发；Vision 专用转发响应空闲撤销；XUDP 对端更新不会打断分帧读取；现有传输、UUID 与 Vision 测试作为回归检查 | XHTTP 仅使用 HTTP/1.1，Reverse 与 ML-KEM 解密未实现 |

@@ -292,7 +292,6 @@ async fn handle_vmess_socks(
                     options,
                 )
                 .await?;
-                read_vmess_response_header(&mut server, &keys).await?;
                 Ok::<_, anyhow::Error>((server, keys))
             }
             .await
@@ -446,7 +445,6 @@ async fn relay_vmess_client_tcp(
     )?;
     let (mut local_reader, mut local_writer) = local.into_split();
     let (server_reader, server_writer) = tokio::io::split(server);
-    let mut server_reader = BodyReader::new(server_reader, response_config);
     let mut server_writer = BodyWriter::new(server_writer, request_config);
 
     let uplink = async {
@@ -467,6 +465,7 @@ async fn relay_vmess_client_tcp(
         }
     };
     let downlink = async {
+        let mut server_reader = client_response_body(server_reader, &keys, response_config).await?;
         let mut buffer = vec![0u8; 32 * 1024];
         loop {
             let read = server_reader
@@ -609,7 +608,6 @@ async fn handle_vmess_packetaddr_associate(
         options,
     )
     .await?;
-    read_vmess_response_header(&mut server, &keys).await?;
     let request_config = BodyConfig::new_request(
         keys.security,
         keys.options,
@@ -623,7 +621,6 @@ async fn handle_vmess_packetaddr_associate(
         keys.request_body_iv,
     )?;
     let (reader, writer) = tokio::io::split(server);
-    let mut reader = BodyReader::new(reader, response_config);
     let mut writer = BodyWriter::new(writer, request_config);
     let peer = Arc::new(Mutex::new(None::<SocketAddr>));
 
@@ -653,6 +650,7 @@ async fn handle_vmess_packetaddr_associate(
         let session = session.clone();
         let udp = udp.clone();
         async move {
+            let mut reader = client_response_body(reader, &keys, response_config).await?;
             loop {
                 let Some(packet) = reader.read_packet().await? else {
                     return Ok::<(), anyhow::Error>(());
@@ -707,7 +705,6 @@ async fn handle_vmess_xudp_associate(
         options,
     )
     .await?;
-    read_vmess_response_header(&mut server, &keys).await?;
     let request_config = BodyConfig::new_request(
         keys.security,
         keys.options,
@@ -721,7 +718,6 @@ async fn handle_vmess_xudp_associate(
         keys.request_body_iv,
     )?;
     let (reader, writer) = tokio::io::split(server);
-    let mut reader = BodyReader::new(reader, response_config);
     let mut writer = BodyWriter::new(writer, request_config);
     let peer = Arc::new(Mutex::new(None::<SocketAddr>));
 
@@ -756,6 +752,7 @@ async fn handle_vmess_xudp_associate(
         let session = session.clone();
         let udp = udp.clone();
         async move {
+            let mut reader = client_response_body(reader, &keys, response_config).await?;
             let mut current_source = None;
             loop {
                 let Some(packet) = reader.read_packet().await? else {
@@ -807,7 +804,6 @@ async fn run_vmess_udp_tunnel(
     let security = SecurityType::from_name(&config.security)?;
     let options = vmess_request_options(CMD_UDP, security);
     let keys = write_vmess_request(&mut server, &user, CMD_UDP, target, security, options).await?;
-    read_vmess_response_header(&mut server, &keys).await?;
     let request_config = BodyConfig::new_request(
         keys.security,
         keys.options,
@@ -822,7 +818,6 @@ async fn run_vmess_udp_tunnel(
     )?;
     let (reader, writer) = tokio::io::split(server);
     let mut writer = BodyWriter::new(writer, request_config);
-    let mut reader = BodyReader::new(reader, response_config);
     let send = async {
         while let Some(data) = udp_tunnel::next_packet(&mut packets, &replies).await? {
             writer.write_packet_plain(&data).await?;
@@ -830,6 +825,7 @@ async fn run_vmess_udp_tunnel(
         Ok::<_, anyhow::Error>(())
     };
     let receive = async {
+        let mut reader = client_response_body(reader, &keys, response_config).await?;
         while let Some(data) = reader.read_packet().await? {
             replies.send(&data).await?;
         }
@@ -1092,24 +1088,22 @@ where
         &[auth_id.as_slice(), connection_nonce.as_slice()],
     );
 
-    writer.write_all(&auth_id).await?;
-    writer
-        .write_all(&encrypt_aes_gcm(
-            &length_key,
-            &length_nonce[..12],
-            &(header.len() as u16).to_be_bytes(),
-            &auth_id,
-        )?)
-        .await?;
-    writer.write_all(&connection_nonce).await?;
-    writer
-        .write_all(&encrypt_aes_gcm(
-            &payload_key,
-            &payload_nonce[..12],
-            &header,
-            &auth_id,
-        )?)
-        .await?;
+    // One request write avoids four separate WebSocket frames or XHTTP POSTs.
+    let encrypted_length = encrypt_aes_gcm(
+        &length_key,
+        &length_nonce[..12],
+        &(header.len() as u16).to_be_bytes(),
+        &auth_id,
+    )?;
+    let encrypted_header = encrypt_aes_gcm(&payload_key, &payload_nonce[..12], &header, &auth_id)?;
+    let mut request = Vec::with_capacity(
+        auth_id.len() + encrypted_length.len() + connection_nonce.len() + encrypted_header.len(),
+    );
+    request.extend_from_slice(&auth_id);
+    request.extend_from_slice(&encrypted_length);
+    request.extend_from_slice(&connection_nonce);
+    request.extend_from_slice(&encrypted_header);
+    writer.write_all(&request).await?;
     writer.flush().await.context("flush VMess request")?;
 
     Ok(VmessClientKeys {
@@ -1295,6 +1289,18 @@ where
         .write_all(&encode_vmess_response_header(&keys)?)
         .await
         .context("write VMess response header")
+}
+
+// Xray buffers the response header until the first destination bytes. Start
+// uplink immediately after flushing the request and authenticate the header
+// in the independent downlink before decoding any TCP or UDP payload.
+async fn client_response_body<R: AsyncRead + Unpin>(
+    mut reader: R,
+    keys: &VmessClientKeys,
+    config: BodyConfig,
+) -> Result<BodyReader<R>> {
+    read_vmess_response_header(&mut reader, keys).await?;
+    Ok(BodyReader::new(reader, config))
 }
 
 async fn read_vmess_response_header<R>(reader: &mut R, keys: &VmessClientKeys) -> Result<()>

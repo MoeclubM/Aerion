@@ -24,6 +24,7 @@ Unsupported options fail at config time. See [limitations.md](limitations.md).
 ## Transport and TLS extras
 
 - **VLESS / Trojan / VMess stream transports:** raw TCP, WebSocket, HTTPUpgrade, HTTP/2, gRPC, HTTP/1.1 XHTTP/SplitHTTP with `stream-one`, `stream-up` and `packet-up`. See [configuration and limits](config.md#xhttp).
+- **VLESS and VMess startup**. The local SOCKS CONNECT reply follows a successful upstream transport connection and request flush. Some peers buffer their response header until the destination responds. The client validates it before delivering any downstream data. A later rejection closes the stream and the SOCKS reply alone does not confirm destination reachability.
 - **REALITY:** server ClientHello auth (X25519, AES-GCM session id, short_id, camouflage dest) and a client TLS 1.3 path with a custom ClientHello builder.
 - **uTLS helpers:** map mihomo names (`chrome`, `firefox`, `safari`, `ios`, `android`, `edge`, `360`, `qq`, randomized) to ClientHello profiles. Exact Go uTLS JA3 parity applies to generated raw hellos, not to rustls’ built-in handshake.
 - **ECH:** server-side keys when built with the default `server-ech` feature (BoringSSL). Client `echConfigList` is not implemented.

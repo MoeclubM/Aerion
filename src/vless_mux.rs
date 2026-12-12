@@ -92,7 +92,10 @@ where
     let writer = Arc::new(AsyncMutex::new(writer));
     let sessions = Arc::new(Mutex::new(HashMap::new()));
 
-    let result = relay_frames(&mut reader, writer, sessions.clone(), session).await;
+    let result = tokio::select! {
+        _=session.cancelled()=>Err(anyhow::anyhow!("core session cancelled")),
+        result=relay_frames(&mut reader,writer,sessions.clone(),session.clone())=>result,
+    };
     close_all_sessions(sessions).await;
     result
 }
@@ -132,10 +135,6 @@ where
                 .await
                 .context("read local TCP")?;
             if read == 0 {
-                mux_writer
-                    .write_all(&encode_frame(session_id, STATUS_END, None, &[], false)?)
-                    .await
-                    .context("write VLESS mux end frame")?;
                 return Ok::<(), anyhow::Error>(());
             }
             session.record_upload(read).await?;
@@ -175,13 +174,21 @@ where
     };
 
     let result = tokio::select! {
+        _=session.cancelled()=>Err(anyhow::anyhow!("core session cancelled")),
         result = local_to_mux => result,
         result = mux_to_local => result,
     };
-    let _ = mux_writer
-        .write_all(&encode_frame(session_id, STATUS_END, None, &[], false)?)
-        .await;
-    let _ = local_writer.shutdown().await;
+    // Both directions share a single terminal frame. A blocked upstream must
+    // not delay local FIN or keep an idle client alive after revocation.
+    let end = encode_frame(session_id, STATUS_END, None, &[], false)?;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let close_mux = async {
+            mux_writer.write_all(&end).await?;
+            mux_writer.shutdown().await
+        };
+        let _ = tokio::join!(close_mux, local_writer.shutdown());
+    })
+    .await;
     result
 }
 
@@ -226,6 +233,9 @@ where
         previous.shutdown().await;
     }
 
+    // A fast destination can FIN on another worker before its entry is
+    // visible. A failed insertion drops the sender and releases the task.
+    let (start, ready) = tokio::sync::oneshot::channel();
     let entry = match target.network {
         TargetNetwork::Tcp => {
             open_tcp_session(
@@ -234,6 +244,7 @@ where
                 writer.clone(),
                 sessions.clone(),
                 session.clone(),
+                ready,
             )
             .await?
         }
@@ -244,12 +255,16 @@ where
                 writer.clone(),
                 sessions.clone(),
                 session.clone(),
+                ready,
             )
             .await?
         }
     };
 
     insert_session(sessions, frame.session_id, entry.clone())?;
+    start
+        .send(())
+        .map_err(|_| anyhow::anyhow!("VLESS mux receiver stopped before registration"))?;
     if frame.has_data {
         session.record_upload(frame.payload.len()).await?;
         send_frame_to_session(&entry, None, &frame.payload).await?;
@@ -290,6 +305,7 @@ async fn open_tcp_session<W>(
     writer: Arc<AsyncMutex<W>>,
     sessions: Sessions,
     session: CoreSession,
+    ready: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Arc<SessionEntry>>
 where
     W: AsyncWrite + Unpin + Send + 'static,
@@ -302,7 +318,9 @@ where
         let writer = writer.clone();
         let sessions = sessions.clone();
         async move {
-            tokio::task::yield_now().await;
+            if ready.await.is_err() {
+                return;
+            }
             let has_error = relay_tcp_to_client(session_id, remote_reader, writer.clone(), session)
                 .await
                 .is_err();
@@ -328,12 +346,17 @@ async fn open_udp_session<W>(
     writer: Arc<AsyncMutex<W>>,
     sessions: Sessions,
     session: CoreSession,
+    ready: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Arc<SessionEntry>>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let generation = next_session_generation();
-    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await.context("bind mux UDP")?);
+    let socket = Arc::new(
+        socket_protect::bind_dual_stack_udp()
+            .await
+            .context("bind mux UDP")?,
+    );
     let udp_session = UdpSession {
         socket: socket.clone(),
         default_destination: destination,
@@ -343,7 +366,9 @@ where
         let writer = writer.clone();
         let sessions = sessions.clone();
         async move {
-            tokio::task::yield_now().await;
+            if ready.await.is_err() {
+                return;
+            }
             let has_error = relay_udp_to_client(session_id, socket, writer.clone(), session)
                 .await
                 .is_err();
@@ -391,9 +416,7 @@ async fn send_frame_to_session(
                 None => &session.default_destination,
             };
             let target = target_socket_addr_cached(destination, &session.destination_cache).await?;
-            session
-                .socket
-                .send_to(payload, target)
+            socket_protect::send_to_dual_stack(&session.socket, payload, target)
                 .await
                 .with_context(|| format!("send mux UDP payload to {target}"))?;
             Ok(())
@@ -445,7 +468,7 @@ where
             session_id,
             Some(&FrameTarget {
                 network: TargetNetwork::Udp,
-                destination: ProxyTarget::Ip(source),
+                destination: ProxyTarget::Ip(crate::protocol::canonicalize_socket_addr(source)),
             }),
             &buffer[..read],
         )
@@ -779,11 +802,19 @@ where
     R: AsyncRead + Unpin,
 {
     let mut bytes = [0u8; 2];
-    match reader.read_exact(&mut bytes).await {
-        Ok(_) => Ok(Some(u16::from_be_bytes(bytes))),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(error) => Err(error).context(context.to_string()),
+    if reader
+        .read(&mut bytes[..1])
+        .await
+        .context(context.to_owned())?
+        == 0
+    {
+        return Ok(None);
     }
+    reader
+        .read_exact(&mut bytes[1..])
+        .await
+        .context(context.to_owned())?;
+    Ok(Some(u16::from_be_bytes(bytes)))
 }
 
 async fn read_u16<R>(reader: &mut R, context: &str) -> Result<u16>

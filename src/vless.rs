@@ -11,7 +11,10 @@ use rustls::pki_types::ServerName;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, ready};
+use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -234,8 +237,7 @@ async fn handle_vless_socks_with_core(
                 } else {
                     write_vless_request(&mut server, &user, CMD_TCP, &target, &config.flow).await?;
                 }
-                read_vless_response_header(&mut server).await?;
-                Ok::<_, anyhow::Error>((server, user, vision))
+                Ok::<_, anyhow::Error>((ResponseStream::new(server), user, vision))
             }
             .await
             {
@@ -303,7 +305,7 @@ async fn handle_vless_udp_associate_counted(
         async move {
             let mut server = connect_vless_server(&config, None).await?;
             write_vless_request(&mut server, &user, CMD_UDP, &replies.target, "").await?;
-            read_vless_response_header(&mut server).await?;
+            let server = ResponseStream::new(server);
             let (mut reader, mut writer) = tokio::io::split(server);
             let send = async {
                 while let Some(data) = udp_tunnel::next_packet(&mut packets, &replies).await? {
@@ -333,7 +335,7 @@ async fn handle_vless_xudp_associate_counted(
 ) -> Result<()> {
     let mut server = connect_vless_server(&config, None).await?;
     write_vless_request(&mut server, &user, CMD_MUX, &vless_xudp::mux_target(), "").await?;
-    read_vless_response_header(&mut server).await?;
+    let server = ResponseStream::new(server);
     let (mut reader, mut writer) = tokio::io::split(server);
     let peer = Arc::new(tokio::sync::Mutex::new(None::<SocketAddr>));
 
@@ -693,7 +695,7 @@ where
 
 async fn relay_vision_client_counted(
     local: TcpStream,
-    server: BoxedVlessStream,
+    server: ResponseStream<BoxedVlessStream>,
     user: [u8; 16],
     session: CoreSession,
     vision: Arc<VisionControl>,
@@ -878,24 +880,86 @@ where
         .context("write VLESS response header")
 }
 
-async fn read_vless_response_header<R>(reader: &mut R) -> Result<()>
-where
-    R: AsyncRead + Unpin,
-{
-    let version = read_u8(reader).await?;
-    ensure!(
-        version == VERSION,
-        "unsupported VLESS response version {version:#x}"
-    );
-    let addons_len = read_u8(reader).await? as usize;
-    if addons_len > 0 {
-        let mut addons = vec![0u8; addons_len];
-        reader
-            .read_exact(&mut addons)
-            .await
-            .context("read VLESS response addons")?;
+// VLESS has no CONNECT acknowledgement. Xray may coalesce the response
+// header with the first destination payload. Never block the request body on
+// that header, but consume and validate it before exposing any response byte.
+struct ResponseStream<S> {
+    inner: S,
+    header: [u8; 2],
+    received: usize,
+    remaining: usize,
+}
+
+impl<S> ResponseStream<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            header: [0; 2],
+            received: 0,
+            remaining: 0,
+        }
     }
-    Ok(())
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ResponseStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        while this.received < 2 {
+            let mut dst = ReadBuf::new(&mut this.header[this.received..]);
+            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut dst))?;
+            let n = dst.filled().len();
+            if n == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            if this.header[0] != VERSION {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unsupported VLESS response version {:#x}", this.header[0]),
+                )));
+            }
+            this.received += n;
+            this.remaining = this.header[1] as usize;
+        }
+        if this.remaining > 0 {
+            let mut addons = [0; 255];
+            while this.remaining > 0 {
+                let mut dst = ReadBuf::new(&mut addons[..this.remaining]);
+                ready!(Pin::new(&mut this.inner).poll_read(cx, &mut dst))?;
+                let n = dst.filled().len();
+                if n == 0 {
+                    return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+                this.remaining -= n;
+            }
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ResponseStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 async fn write_vless_udp_frame<W>(writer: &mut W, payload: &[u8]) -> Result<()>
