@@ -1543,6 +1543,15 @@ fn parses_vless_xhttp_transport() -> Result<()> {
         "edge.example.com"
     );
     assert_eq!(vless.transport.mode, "stream-one");
+    for mode in ["stream-up", "packet-up"] {
+        let config: SingBoxConfig = serde_json::from_str(&json.replace("stream-one", mode))?;
+        let SingBoxClientConfig::Vless(split) =
+            config.outbounds[0].to_client_config("127.0.0.1:1080".parse()?)?
+        else {
+            bail!("expected VLESS")
+        };
+        assert_eq!(split.transport.mode, mode);
+    }
     Ok(())
 }
 

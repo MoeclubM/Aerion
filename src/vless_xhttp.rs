@@ -23,12 +23,21 @@ enum XhttpRole {
     Server,
 }
 
+// A packet keeps its listener-wide byte reservation until the application
+// consumes the final byte or the transport is dropped, including channel time.
+#[derive(Default)]
+struct Payload {
+    bytes: Vec<u8>,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+type Incoming = Result<Payload, String>;
+
 pub struct XhttpStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    reader: mpsc::Receiver<Result<Vec<u8>, String>>,
-    current: Vec<u8>,
+    reader: mpsc::Receiver<Incoming>,
+    current: Payload,
     current_pos: usize,
     writer: WriteHalf<S>,
     role: XhttpRole,
@@ -37,6 +46,7 @@ where
     pending_pos: usize,
     pending_payload_len: Option<usize>,
     close_sent: bool,
+    upload_closing: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -100,12 +110,12 @@ where
         writer: WriteHalf<S>,
         role: XhttpRole,
         response_head_sent: bool,
-        rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+        rx: mpsc::Receiver<Incoming>,
         read_task: tokio::task::JoinHandle<()>,
     ) -> Self {
         Self {
             reader: rx,
-            current: Vec::new(),
+            current: Payload::default(),
             current_pos: 0,
             writer,
             role,
@@ -114,6 +124,7 @@ where
             pending_pos: 0,
             pending_payload_len: None,
             close_sent: false,
+            upload_closing: None,
             read_task,
         }
     }
@@ -173,20 +184,25 @@ where
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
-            if self.current_pos < self.current.len() {
-                let len = buf.remaining().min(self.current.len() - self.current_pos);
+            if self.current_pos < self.current.bytes.len() {
+                let len = buf
+                    .remaining()
+                    .min(self.current.bytes.len() - self.current_pos);
                 let end = self.current_pos + len;
-                buf.put_slice(&self.current[self.current_pos..end]);
+                buf.put_slice(&self.current.bytes[self.current_pos..end]);
                 self.current_pos = end;
-                if self.current_pos == self.current.len() {
-                    self.current.clear();
+                if self.current_pos == self.current.bytes.len() {
+                    self.current = Payload::default();
                     self.current_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
             }
             match ready!(Pin::new(&mut self.reader).poll_recv(cx)) {
-                Some(Ok(payload)) if payload.is_empty() => continue,
+                Some(Ok(payload)) if payload.bytes.is_empty() => continue,
                 Some(Ok(payload)) => {
                     self.current = payload;
                     self.current_pos = 0;
@@ -242,6 +258,9 @@ where
         self.pending_payload_len = None;
         if !self.close_sent {
             self.close_sent = true;
+            if let Some(closing) = &self.upload_closing {
+                closing.store(true, std::sync::atomic::Ordering::Release);
+            }
             self.queue_close();
         }
         ready!(self.as_mut().poll_pending(cx))?;
@@ -307,7 +326,7 @@ fn request_head(
 
 async fn read_chunks<R: AsyncRead + Unpin>(
     reader: R,
-    sender: mpsc::Sender<Result<Vec<u8>, String>>,
+    sender: mpsc::Sender<Incoming>,
     role: XhttpRole,
 ) -> Result<()> {
     // Buffer only while we own the reader, including any bytes after the HTTP head.
@@ -328,7 +347,14 @@ async fn read_chunks<R: AsyncRead + Unpin>(
             if size == 0 {
                 chunk_end(&mut reader).await?;
             }
-            if sender.send(Ok(data)).await.is_err() {
+            if sender
+                .send(Ok(Payload {
+                    bytes: data,
+                    _permit: None,
+                }))
+                .await
+                .is_err()
+            {
                 return Ok(());
             }
         }

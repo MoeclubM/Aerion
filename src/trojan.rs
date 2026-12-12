@@ -540,14 +540,16 @@ async fn write_trojan_request<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    let mut header = Vec::with_capacity(96);
+    header.extend_from_slice(trojan_auth(password).as_bytes());
+    header.extend_from_slice(b"\r\n");
+    header.push(command);
+    write_trojan_address_sync(&mut header, target)?;
+    header.extend_from_slice(b"\r\n");
     writer
-        .write_all(trojan_auth(password).as_bytes())
+        .write_all(&header)
         .await
-        .context("write Trojan auth")?;
-    writer.write_all(b"\r\n").await?;
-    writer.write_all(&[command]).await?;
-    write_trojan_address(writer, target).await?;
-    writer.write_all(b"\r\n").await?;
+        .context("write Trojan request")?;
     writer.flush().await.context("flush Trojan request")
 }
 
@@ -598,18 +600,6 @@ fn encode_trojan_udp_packet(target: &ProxyTarget, payload: &[u8]) -> Result<Vec<
     packet.extend_from_slice(b"\r\n");
     packet.extend_from_slice(payload);
     Ok(packet)
-}
-
-async fn write_trojan_address<W>(writer: &mut W, target: &ProxyTarget) -> Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    let mut encoded = Vec::new();
-    write_trojan_address_sync(&mut encoded, target)?;
-    writer
-        .write_all(&encoded)
-        .await
-        .context("write Trojan address")
 }
 
 fn write_trojan_address_sync(out: &mut Vec<u8>, target: &ProxyTarget) -> Result<()> {

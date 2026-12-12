@@ -83,6 +83,31 @@ async fn socks_client_reaches_tcp_target_through_vmess_server() -> Result<()> {
 
 #[tokio::test]
 async fn socks_client_reaches_tcp_target_through_vmess_websocket() -> Result<()> {
+    vmess_transport_echo(VlessTransportConfig::websocket(
+        Some("/vmess".into()),
+        None,
+        vec![],
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn vmess_split_upload_transports() -> Result<()> {
+    for mode in ["packet-up", "stream-up"] {
+        let transport = VlessTransportConfig::xhttp(
+            Some("/split?test=1".into()),
+            None,
+            vec![],
+            Some(mode.into()),
+        )?;
+        vmess_transport_echo(transport)
+            .await
+            .with_context(|| format!("vmess {mode}"))?;
+    }
+    Ok(())
+}
+
+async fn vmess_transport_echo(transport: VlessTransportConfig) -> Result<()> {
     let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
     let echo_addr = echo_listener.local_addr()?;
     let echo_task = tokio::spawn(async move {
@@ -95,7 +120,6 @@ async fn socks_client_reaches_tcp_target_through_vmess_websocket() -> Result<()>
 
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
     let server_addr = unused_tcp_addr()?;
-    let transport = VlessTransportConfig::websocket(Some("/vmess".to_string()), None, Vec::new());
     let server_task = tokio::spawn(run_vmess_server(VmessServerConfig {
         listen: server_addr,
         user_id: user_id.clone(),
@@ -138,7 +162,7 @@ async fn socks_client_reaches_tcp_target_through_vmess_websocket() -> Result<()>
         socks_echo(client_addr, echo_addr, b"hello vmess ws"),
     )
     .await
-    .context("VMess WebSocket TCP end-to-end test timed out")
+    .context("VMess transport TCP end-to-end test timed out")
     .and_then(|inner| inner);
 
     client_task.abort();

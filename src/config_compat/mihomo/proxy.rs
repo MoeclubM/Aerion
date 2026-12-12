@@ -577,7 +577,7 @@ impl MihomoVmessProxy {
             network,
             self.ws_opts.as_ref(),
             self.grpc_opts.as_ref(),
-            None,
+            self.xhttp_opts.as_ref(),
         )?;
         if self.tls {
             ensure_vless_alpn(&self.name, &transport, self.alpn.as_ref())?;
@@ -628,7 +628,7 @@ impl MihomoTrojanProxy {
             network,
             self.ws_opts.as_ref(),
             self.grpc_opts.as_ref(),
-            None,
+            self.xhttp_opts.as_ref(),
         )?;
         ensure_vless_alpn(&self.name, &transport, self.alpn.as_ref())?;
         Ok(TrojanClientConfig {

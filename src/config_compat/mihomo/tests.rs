@@ -1178,6 +1178,15 @@ proxies:
         "edge.example.com"
     );
     assert_eq!(vless.transport.mode, "stream-one");
+    for mode in ["stream-up", "packet-up"] {
+        let config: MihomoConfig = serde_yaml::from_str(&yaml.replace("stream-one", mode))?;
+        let MihomoClientConfig::Vless(split) =
+            config.proxies[0].to_client_config("127.0.0.1:1080".parse()?)?
+        else {
+            bail!("expected VLESS")
+        };
+        assert_eq!(split.transport.mode, mode);
+    }
     Ok(())
 }
 
@@ -1571,5 +1580,44 @@ proxies:
         .to_client_config("127.0.0.1:1080".parse()?)
         .expect_err("Mieru shaping must not be silently ignored");
     assert!(error.to_string().contains("traffic pattern"));
+    Ok(())
+}
+
+#[test]
+fn maps_split_upload_modes_for_vmess_and_trojan() -> Result<()> {
+    let config: MihomoConfig = serde_yaml::from_str(
+        r#"
+proxies:
+  - name: vm
+    type: vmess
+    server: example.org
+    port: 443
+    uuid: a3482e88-686a-4a58-8126-99c9df64b7bf
+    network: splithttp
+    splithttp-opts:
+      mode: stream-up
+      headers: {Host: edge.example.org}
+  - name: tr
+    type: trojan
+    server: example.org
+    port: 443
+    password: test
+    network: xhttp
+    xhttp-opts:
+      mode: packet-up
+      path: /test
+"#,
+    )?;
+    let addr = "127.0.0.1:1080".parse()?;
+    let MihomoClientConfig::Vmess(vm) = config.proxies[0].to_client_config(addr)? else {
+        bail!("expected VMess")
+    };
+    assert_eq!(vm.transport.mode, "stream-up");
+    assert_eq!(vm.transport.host.as_deref(), Some("edge.example.org"));
+    let MihomoClientConfig::Trojan(tr) = config.proxies[1].to_client_config(addr)? else {
+        bail!("expected Trojan")
+    };
+    assert_eq!(tr.transport.mode, "packet-up");
+    assert_eq!(tr.transport.path, "/test");
     Ok(())
 }

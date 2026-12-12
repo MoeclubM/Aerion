@@ -925,6 +925,12 @@ async fn run_aerion_config(
 }
 
 async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAddr>) -> Result<()> {
+    if client.xhttp_mode.is_some() {
+        ensure!(
+            is_vless(&client.protocol) || is_vmess(&client.protocol) || is_trojan(&client.protocol),
+            "xhttp_mode requires a VLESS, VMess or Trojan profile"
+        );
+    }
     if let Some(listen) = listen {
         client.listen = listen;
     }
@@ -1196,6 +1202,12 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
 }
 
 async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAddr>) -> Result<()> {
+    if server.xhttp_mode.is_some() {
+        ensure!(
+            is_vless(&server.protocol) || is_vmess(&server.protocol) || is_trojan(&server.protocol),
+            "xhttp_mode requires a VLESS, VMess or Trojan profile"
+        );
+    }
     if let Some(listen) = listen {
         server.listen = listen;
     }

@@ -24,6 +24,28 @@ Common fields:
 
 TLS clients accept `ca_cert_paths` and sing-box `tls.certificate_path` custom roots.
 
+### XHTTP
+
+Use matching settings on both sides of a native VLESS, VMess or Trojan profile. The following fields go inside the existing client or server section.
+
+```toml
+network = "xhttp"
+path = "/transport"
+xhttp_mode = "packet-up"
+```
+
+| Mode | HTTP/1.1 requests |
+| --- | --- |
+| `stream-one` | One chunked POST carries both directions. This remains the default for omitted mode and `auto` |
+| `stream-up` | One GET for downloads and one chunked POST for uploads, with the same session ID |
+| `packet-up` | One GET and up to four concurrent, numbered POSTs. Each POST carries up to 128 KiB from this client |
+
+`splithttp` aliases `xhttp`. Use `xhttp-opts.mode` in mihomo, `streamSettings.xhttpSettings.mode` in Xray, or `transport.mode` in sing-box. TLS requires HTTP/1.1 ALPN. The XHTTP modes use the same server address and transport security on each connection. Vision still requires raw TCP.
+
+The client appends the session ID and optional decimal packet sequence to the path before any query. The first sequence is zero. A listener allows 1,024 split sessions with a 30-packet receive window per session, a 1,000,000-byte POST limit and a shared 64 MiB packet body budget. Incomplete pairs and missing sequences expire after 30 seconds. Closing the GET releases the session. A reverse proxy must route both directions to the same listener and allow streaming without response buffering.
+
+Library users create one `vless_transport::ServerTransport` per listener and clone it for accepted sockets. For split clients, pass a protected TCP/TLS dial function to `connect_split_transport`. Single-connection helpers reject split modes.
+
 ## Compatibility profiles
 
 The CLI can run mihomo, Xray, and sing-box client profiles directly. If a file has several proxies/outbounds, pass `--profile`. Built-in direct/block outbounds become local route clients; they do not spawn fake upstream processes.

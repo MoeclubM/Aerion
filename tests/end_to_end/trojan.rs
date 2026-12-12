@@ -81,6 +81,31 @@ async fn socks_client_reaches_tcp_target_through_trojan_server() -> Result<()> {
 
 #[tokio::test]
 async fn socks_client_reaches_tcp_target_through_trojan_websocket_server() -> Result<()> {
+    trojan_transport_echo(VlessTransportConfig::websocket(
+        Some("/trojan".into()),
+        None,
+        vec![],
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn trojan_split_upload_transports() -> Result<()> {
+    for mode in ["packet-up", "stream-up"] {
+        let transport = VlessTransportConfig::xhttp(
+            Some("/split?test=1".into()),
+            None,
+            vec![],
+            Some(mode.into()),
+        )?;
+        trojan_transport_echo(transport)
+            .await
+            .with_context(|| format!("trojan {mode}"))?;
+    }
+    Ok(())
+}
+
+async fn trojan_transport_echo(transport: VlessTransportConfig) -> Result<()> {
     tls::init_crypto();
 
     let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -99,7 +124,6 @@ async fn socks_client_reaches_tcp_target_through_trojan_websocket_server() -> Re
     let key_path = temp.path().join("trojan-ws.key");
     std::fs::write(&cert_path, certified.cert.pem())?;
     std::fs::write(&key_path, certified.signing_key.serialize_pem())?;
-    let transport = VlessTransportConfig::websocket(Some("/trojan".to_string()), None, Vec::new());
 
     let server_addr = unused_tcp_addr()?;
     let server_task = tokio::spawn(run_trojan_server(TrojanServerConfig {
@@ -142,7 +166,7 @@ async fn socks_client_reaches_tcp_target_through_trojan_websocket_server() -> Re
         socks_echo(client_addr, echo_addr, b"hello trojan ws"),
     )
     .await
-    .context("Trojan WebSocket TCP end-to-end test timed out")
+    .context("Trojan transport TCP end-to-end test timed out")
     .and_then(|inner| inner);
 
     client_task.abort();

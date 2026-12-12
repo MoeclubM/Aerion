@@ -102,6 +102,12 @@ impl VlessTransportConfig {
         mode: Option<String>,
     ) -> Result<Self> {
         let mode = normalize_xhttp_mode(mode)?;
+        let host = host.or_else(|| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("host"))
+                .map(|(_, v)| v.clone())
+        });
         Ok(Self {
             kind: VlessTransportKind::Xhttp,
             path: normalize_path(path),

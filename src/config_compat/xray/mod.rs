@@ -591,6 +591,17 @@ impl XrayStreamSettings {
         if let Some(http) = &self.http_settings {
             http.reject_unsupported_extra_fields(owner)?;
         }
+        if self.xhttp_settings.is_some() || self.split_http_settings.is_some() {
+            ensure!(
+                self.network.trim().eq_ignore_ascii_case("xhttp")
+                    || self.network.trim().eq_ignore_ascii_case("splithttp"),
+                "{owner} XHTTP settings require xhttp or splithttp network"
+            );
+            ensure!(
+                self.xhttp_settings.is_none() || self.split_http_settings.is_none(),
+                "{owner} cannot combine xhttpSettings and splithttpSettings"
+            );
+        }
         if let Some(xhttp) = &self.xhttp_settings {
             xhttp.reject_unsupported_extra_fields(owner, "xhttpSettings")?;
         }

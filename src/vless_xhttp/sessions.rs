@@ -37,6 +37,7 @@ struct Session {
 #[derive(Default)]
 struct State {
     bound: bool,
+    closed: bool,
     stream_claimed: bool,
     stream: Option<Stream>,
     next: u64,
@@ -50,7 +51,9 @@ struct Binding<'a> {
 
 impl Drop for Binding<'_> {
     fn drop(&mut self) {
-        self.sessions.table.lock().unwrap().remove(self.id);
+        if let Some(session) = self.sessions.table.lock().unwrap().remove(self.id) {
+            session.state.lock().unwrap().closed = true;
+        }
     }
 }
 
@@ -75,6 +78,7 @@ impl Sessions {
                         if table.get(&id).is_some_and(|s| Arc::ptr_eq(s, &entry))
                             && !entry.state.lock().unwrap().bound
                         {
+                            entry.state.lock().unwrap().closed = true;
                             table.remove(&id);
                         }
                     }
@@ -92,7 +96,7 @@ impl Sessions {
 
     pub(crate) async fn serve<F, Fut>(
         &self,
-        mut io: Stream,
+        io: Stream,
         config: &VlessTransportConfig,
         mut handler: F,
     ) -> Result<()>
@@ -100,6 +104,8 @@ impl Sessions {
         F: FnMut(Stream) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        // Keep prefetched payload and subsequent keep-alive requests together.
+        let mut io: Stream = Box::new(BufReader::new(io));
         let mut reused = false;
         loop {
             let head = match timeout(WAIT, vless_http::read_http_head(&mut io)).await {
@@ -166,6 +172,7 @@ impl Sessions {
                 let session = self.lookup(id, false)?;
                 {
                     let mut state = session.state.lock().unwrap();
+                    ensure!(!state.closed, "XHTTP session closed");
                     ensure!(!state.stream_claimed, "duplicate XHTTP upload stream");
                     state.stream_claimed = true;
                     state.stream = Some(io);
@@ -188,7 +195,7 @@ impl Sessions {
                 .parse::<usize>()?;
             ensure!((1..=MAX_POST).contains(&n), "invalid XHTTP packet length");
             // Reserve before allocating or reading the body. The permit follows
-            // the packet until the reordering queue hands it to the reader.
+            // the packet through reordering and application consumption.
             let permit = self
                 .budget
                 .clone()
@@ -216,6 +223,7 @@ impl Sessions {
 impl Session {
     fn push(&self, seq: u64, data: Vec<u8>, permit: OwnedSemaphorePermit) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        ensure!(!state.closed, "XHTTP session closed");
         ensure!(
             seq >= state.next && seq - state.next < WINDOW,
             "XHTTP packet outside receive window"
@@ -227,11 +235,7 @@ impl Session {
         Ok(())
     }
 
-    async fn forward(
-        &self,
-        packet: bool,
-        tx: &mpsc::Sender<Result<Vec<u8>, String>>,
-    ) -> Result<()> {
+    async fn forward(&self, packet: bool, tx: &mpsc::Sender<Incoming>) -> Result<()> {
         if !packet {
             let mut io = timeout(WAIT, async {
                 loop {
@@ -250,6 +254,7 @@ impl Session {
             io.flush().await?;
             return Ok(());
         }
+        let mut deadline = None;
         loop {
             // A gap has a deadline, an established idle tunnel does not.
             let (item, waiting) = {
@@ -263,17 +268,68 @@ impl Session {
                 }
                 (item, seq == 0 || !state.packets.is_empty())
             };
-            if let Some((data, _permit)) = item {
-                if tx.send(Ok(data)).await.is_err() {
+            if let Some((bytes, permit)) = item {
+                deadline = None;
+                if tx
+                    .send(Ok(Payload {
+                        bytes,
+                        _permit: Some(permit),
+                    }))
+                    .await
+                    .is_err()
+                {
                     return Ok(());
                 }
             } else if waiting {
-                if timeout(WAIT, self.ready.notified()).await.is_err() {
+                let end = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + WAIT);
+                if tokio::time::timeout_at(end, self.ready.notified())
+                    .await
+                    .is_err()
+                {
                     bail!("missing XHTTP upload packet");
                 }
             } else {
                 self.ready.notified().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listener_scope_disconnect_and_budget_cover_queued_payloads() -> Result<()> {
+        let first = Sessions::default();
+        let second = Sessions::default();
+        let id = "shared-test-session";
+        let one = first.lookup(id, true)?;
+        let binding = Binding {
+            sessions: &first,
+            id,
+        };
+        let other = second.lookup(id, true)?;
+        assert!(!Arc::ptr_eq(&one, &other));
+        assert!(first.lookup(id, true).is_err());
+        let budget = Arc::new(Semaphore::new(3));
+        one.push(0, vec![1, 2, 3], budget.clone().try_acquire_many_owned(3)?)?;
+        let (tx, mut rx) = mpsc::channel(1);
+        let session = one.clone();
+        let task = tokio::spawn(async move { session.forward(true, &tx).await });
+        let data = timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .context("payload")?
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(data.bytes, [1, 2, 3]);
+        assert_eq!(budget.available_permits(), 0);
+        drop(data);
+        assert_eq!(budget.available_permits(), 3);
+        task.abort();
+        drop(binding);
+        assert!(first.table.lock().unwrap().is_empty());
+        assert!(one.push(1, vec![4], budget.try_acquire_owned()?).is_err());
+        assert!(second.lookup(id, true).is_err());
+        Ok(())
     }
 }

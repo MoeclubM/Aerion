@@ -14,7 +14,7 @@ These are also noted in `AGENTS.md` and the protocol modules:
 
 | Area | Status |
 | --- | --- |
-| VLESS XHTTP / SplitHTTP | `stream-one` only. `stream-up` and `packet-up` need a session table and multi-connection upload queue |
+| XHTTP / SplitHTTP | HTTP/1.1 with path-based session IDs and sequences, chunked streams and fixed-length packet POSTs. No HTTP/2 or HTTP/3 XHTTP, independent download endpoint, custom metadata placement or mode negotiation. `auto` retains the `stream-one` mapping |
 | Mieru traffic patterns | TCP/UDP underlays, v3 frames, session heartbeat, idle underlay/session cleanup, and SOCKS full close exist; low-entropy body mode and some implicit padding/nonce shaping are incomplete. Nonzero low-entropy config fails |
 | Shadowsocks SIP003 plugins | Not implemented |
 | Client ECH | `echConfigList` unsupported. Server ECH requires the `server-ech` feature |

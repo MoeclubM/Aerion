@@ -809,18 +809,26 @@ async fn write_vless_request<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    writer.write_all(&[VERSION]).await?;
-    writer.write_all(user).await?;
+    ensure!(
+        matches!(command, CMD_TCP | CMD_UDP | CMD_MUX),
+        "unsupported VLESS command {command:#x}"
+    );
+    // A transport write can become a separate HTTP POST or WebSocket frame.
+    // Validate and assemble the complete request before touching the socket.
     let addons = encode_addons(flow)?;
-    writer.write_all(&[addons.len() as u8]).await?;
-    writer.write_all(&addons).await?;
-    writer.write_all(&[command]).await?;
-    if command != CMD_TCP && command != CMD_UDP && command != CMD_MUX {
-        bail!("unsupported VLESS command {command:#x}");
-    }
+    let mut header = Vec::with_capacity(64 + addons.len());
+    header.push(VERSION);
+    header.extend_from_slice(user);
+    header.push(u8::try_from(addons.len()).context("VLESS addons too long")?);
+    header.extend_from_slice(&addons);
+    header.push(command);
     if command != CMD_MUX {
-        write_vless_address(writer, target).await?;
+        write_vless_address(&mut header, target).await?;
     }
+    writer
+        .write_all(&header)
+        .await
+        .context("write VLESS request")?;
     writer.flush().await.context("flush VLESS request")
 }
 

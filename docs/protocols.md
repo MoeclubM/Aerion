@@ -16,14 +16,14 @@ Unsupported options fail at config time. See [limitations.md](limitations.md).
 | SOCKS | yes | local inbound | CONNECT | ASSOCIATE | No-auth or username/password |
 | Direct / block | yes | — | yes | yes | mihomo `direct`/`reject`, sing-box `direct`/`block`, Xray `freedom`/`blackhole` |
 | Shadowsocks | yes | yes | AEAD / 2022 | SS UDP + UoT | SIP003 plugins fail explicitly |
-| Trojan | yes | yes | TLS stream | UDP over stream | WS / HTTPUpgrade / H2 / gRPC / XHTTP stream-one |
+| Trojan | yes | yes | TLS stream | UDP over stream | WS / HTTPUpgrade / H2 / gRPC / XHTTP |
 | TUIC v5 | yes | yes | QUIC bidi | native datagram or uni stream | UUID + password exporter token |
 | VLESS | yes | yes | TCP / WS / H2 / gRPC / XHTTP | UDP + XUDP + Mux | TLS, REALITY, Vision |
 | VMess | yes | yes | same transports as VLESS | chunk / packetaddr / xudp | AEAD header; `none` / AES-GCM / ChaCha / `auto` / `zero` |
 
 ## Transport and TLS extras
 
-- **VLESS / Trojan / VMess stream transports:** raw TCP, WebSocket, HTTPUpgrade, HTTP/2, gRPC, XHTTP/SplitHTTP `stream-one`.
+- **VLESS / Trojan / VMess stream transports:** raw TCP, WebSocket, HTTPUpgrade, HTTP/2, gRPC, HTTP/1.1 XHTTP/SplitHTTP with `stream-one`, `stream-up` and `packet-up`. See [configuration and limits](config.md#xhttp).
 - **REALITY:** server ClientHello auth (X25519, AES-GCM session id, short_id, camouflage dest) and a client TLS 1.3 path with a custom ClientHello builder.
 - **uTLS helpers:** map mihomo names (`chrome`, `firefox`, `safari`, `ios`, `android`, `edge`, `360`, `qq`, randomized) to ClientHello profiles. Exact Go uTLS JA3 parity applies to generated raw hellos, not to rustls’ built-in handshake.
 - **ECH:** server-side keys when built with the default `server-ech` feature (BoringSSL). Client `echConfigList` is not implemented.
@@ -61,7 +61,7 @@ TUIC v5 over QUIC/TLS with `h3` ALPN, exporter token from UUID + password, TCP C
 
 ### VLESS
 
-Raw TCP, TLS, or REALITY. TCP / WS / HTTPUpgrade / H2 / gRPC / XHTTP stream-one. TCP command, length-prefixed UDP, Vision (`xtls-rprx-vision`), XUDP on `v1.mux.cool:666`, Mux relay, multi-user UUIDs. Mux `STATUS_END` and Vision TCP close both directions (Xray `Session.Close` / first-finisher).
+Raw TCP, TLS, or REALITY. TCP / WS / HTTPUpgrade / H2 / gRPC / XHTTP. TCP command, length-prefixed UDP, Vision (`xtls-rprx-vision`), XUDP on `v1.mux.cool:666`, Mux relay, multi-user UUIDs. Mux `STATUS_END` and Vision TCP close both directions (Xray `Session.Close` / first-finisher).
 
 ### VMess
 

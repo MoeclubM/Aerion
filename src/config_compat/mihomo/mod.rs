@@ -451,6 +451,14 @@ pub struct MihomoVmessProxy {
     pub ws_opts: Option<MihomoWsOptions>,
     #[serde(default, rename = "grpc-opts", alias = "grpc_opts")]
     pub grpc_opts: Option<MihomoGrpcOptions>,
+    #[serde(
+        default,
+        rename = "xhttp-opts",
+        alias = "xhttp_opts",
+        alias = "splithttp-opts",
+        alias = "splithttp_opts"
+    )]
+    pub xhttp_opts: Option<MihomoXhttpOptions>,
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
@@ -489,6 +497,14 @@ pub struct MihomoTrojanProxy {
     pub ws_opts: Option<MihomoWsOptions>,
     #[serde(default, rename = "grpc-opts", alias = "grpc_opts")]
     pub grpc_opts: Option<MihomoGrpcOptions>,
+    #[serde(
+        default,
+        rename = "xhttp-opts",
+        alias = "xhttp_opts",
+        alias = "splithttp-opts",
+        alias = "splithttp_opts"
+    )]
+    pub xhttp_opts: Option<MihomoXhttpOptions>,
     #[serde(flatten)]
     pub fields: BTreeMap<String, Value>,
 }
@@ -1550,10 +1566,6 @@ fn mihomo_transport_config(
             )
         }
         "xhttp" | "splithttp" => {
-            ensure!(
-                protocol.eq_ignore_ascii_case("VLESS"),
-                "mihomo {protocol} proxy {name} uses {network}; Aerion only wires XHTTP transport for VLESS"
-            );
             ensure_unused_ws_opts(protocol, name, ws_opts)?;
             ensure_unused_grpc_opts(protocol, name, grpc_opts)?;
             if let Some(opts) = xhttp_opts {

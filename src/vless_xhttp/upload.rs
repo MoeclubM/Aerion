@@ -39,7 +39,7 @@ where
     let path = session_path(&transport.path, &id);
     let request = request_head(transport, default_host, &path, RequestBody::Download)?;
     let mut down = timeout(WAIT, async {
-        let mut io = dial().await?;
+        let mut io: Stream = Box::new(BufReader::new(dial().await?));
         io.write_all(request.as_bytes()).await?;
         io.flush().await?;
         ensure_response(&vless_http::read_http_head(&mut io).await?)?;
@@ -59,6 +59,8 @@ where
         .await
         .context("XHTTP stream-up timeout")??;
         let (mut responses, writer) = split(up);
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upload_closing = closing.clone();
         let task = tokio::spawn(async move {
             let upload = async {
                 let head = vless_http::read_http_head(&mut responses).await?;
@@ -69,23 +71,28 @@ where
                 // The POST response carries no application data. Keep draining
                 // it while the independent GET supplies the actual downlink.
                 tokio::io::copy(&mut responses, &mut tokio::io::sink()).await?;
-                std::future::pending::<Result<()>>().await
+                ensure!(
+                    upload_closing.load(std::sync::atomic::Ordering::Acquire),
+                    "XHTTP upload closed before shutdown"
+                );
+                Ok::<_, anyhow::Error>(())
             };
+            let download = read_chunks(&mut down, tx.clone(), XhttpRole::Server);
+            tokio::pin!(download);
             let result = tokio::select! {
-                result=read_chunks(&mut down,tx.clone(),XhttpRole::Server)=>result,
-                result=upload=>result,
+                result = &mut download => result,
+                result = upload => match result {
+                    Ok(()) => download.await,
+                    Err(e) => Err(e),
+                },
             };
             if let Err(e) = result {
                 let _ = tx.send(Err(format!("{e:#}"))).await;
             }
         });
-        return Ok(Box::new(XhttpStream::from_parts(
-            writer,
-            XhttpRole::Client,
-            true,
-            rx,
-            task,
-        )));
+        let mut stream = XhttpStream::from_parts(writer, XhttpRole::Client, true, rx, task);
+        stream.upload_closing = Some(closing);
+        return Ok(Box::new(stream));
     }
     ensure!(
         transport.mode == "packet-up",
@@ -143,9 +150,9 @@ async fn post_packet(
     head: String,
     data: Vec<u8>,
 ) -> Result<Option<Stream>> {
-    let mut io = match io {
+    let mut io: Stream = match io {
         Some(io) => io,
-        None => dial().await?,
+        None => Box::new(BufReader::new(dial().await?)),
     };
     io.write_all(head.as_bytes()).await?;
     io.write_all(&data).await?;

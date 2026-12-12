@@ -428,6 +428,32 @@ async fn socks_client_reaches_tcp_target_through_vless_grpc() -> Result<()> {
 
 #[tokio::test]
 async fn socks_client_reaches_tcp_target_through_vless_xhttp() -> Result<()> {
+    vless_transport_echo(VlessTransportConfig::xhttp(
+        Some("/xhttp".into()),
+        None,
+        vec![],
+        Some("stream-one".into()),
+    )?)
+    .await
+}
+
+#[tokio::test]
+async fn vless_split_upload_transports() -> Result<()> {
+    for mode in ["packet-up", "stream-up"] {
+        let transport = VlessTransportConfig::xhttp(
+            Some("/split?test=1".into()),
+            None,
+            vec![],
+            Some(mode.into()),
+        )?;
+        vless_transport_echo(transport)
+            .await
+            .with_context(|| format!("vless {mode}"))?;
+    }
+    Ok(())
+}
+
+async fn vless_transport_echo(transport: VlessTransportConfig) -> Result<()> {
     tls::init_crypto();
 
     let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -449,12 +475,6 @@ async fn socks_client_reaches_tcp_target_through_vless_xhttp() -> Result<()> {
 
     let user_id = "a3482e88-686a-4a58-8126-99c9df64b7bf".to_string();
     let server_addr = unused_tcp_addr()?;
-    let transport = VlessTransportConfig::xhttp(
-        Some("/xhttp".to_string()),
-        None,
-        Vec::new(),
-        Some("stream-one".to_string()),
-    )?;
     let server_task = tokio::spawn(run_vless_server(VlessServerConfig {
         listen: server_addr,
         user_id: user_id.clone(),
@@ -502,7 +522,7 @@ async fn socks_client_reaches_tcp_target_through_vless_xhttp() -> Result<()> {
         socks_echo(client_addr, echo_addr, b"hello vless xhttp"),
     )
     .await
-    .context("VLESS XHTTP TCP end-to-end test timed out")
+    .context("VLESS transport TCP end-to-end test timed out")
     .and_then(|inner| inner);
 
     client_task.abort();
@@ -1014,6 +1034,15 @@ async fn vless_mux_server_finishes_when_tcp_target_fins() -> Result<()> {
 
 #[tokio::test]
 async fn socks_udp_associate_reaches_udp_target_through_vless_xudp() -> Result<()> {
+    vless_udp_echo("xudp").await
+}
+
+#[tokio::test]
+async fn vless_per_target_udp_does_not_block_on_silent_destination() -> Result<()> {
+    vless_udp_echo("packet").await
+}
+
+async fn vless_udp_echo(encoding: &str) -> Result<()> {
     tls::init_crypto();
 
     let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
@@ -1066,7 +1095,7 @@ async fn socks_udp_associate_reaches_udp_target_through_vless_xudp() -> Result<(
             disable_system_roots: false,
             pinned_cert_sha256: Vec::new(),
             flow: String::new(),
-            packet_encoding: "xudp".to_string(),
+            packet_encoding: encoding.to_string(),
             mux: false,
             udp: true,
             client_fingerprint: None,
@@ -1086,6 +1115,18 @@ async fn socks_udp_associate_reaches_udp_target_through_vless_xudp() -> Result<(
         write_socks_udp_associate(&mut control).await?;
         let udp_bind = read_socks_reply_addr(&mut control).await?;
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        // Keep this socket bound and deliberately send no reply.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        if encoding == "packet" {
+            udp.send_to(
+                &socks_udp_packet(silent.local_addr()?, b"no reply")?,
+                udp_bind,
+            )
+            .await?;
+            let mut first = [0; 64];
+            let (n, _) = silent.recv_from(&mut first).await?;
+            assert_eq!(&first[..n], b"no reply");
+        }
         udp.send_to(&socks_udp_packet(udp_echo_addr, b"hello xudp")?, udp_bind)
             .await?;
 

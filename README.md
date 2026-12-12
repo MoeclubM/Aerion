@@ -38,7 +38,7 @@ Xboard
 | HTTP / SOCKS | ✓ | 入站 | CONNECT | SOCKS UDP |
 | 直连 / 阻断 | ✓ | — | ✓ | ✓ |
 
-VLESS / Trojan / VMess 支持 raw TCP、WebSocket、HTTPUpgrade、HTTP/2、gRPC 和 XHTTP `stream-one`。VLESS 另支持 REALITY 与 XTLS Vision。Hysteria2 可开 Salamander 与 BBR。更细的字段与已知限制见 [docs](docs/README.md)。
+VLESS / Trojan / VMess 支持 raw TCP、WebSocket、HTTPUpgrade、HTTP/2、gRPC 和 HTTP/1.1 XHTTP（`stream-one`、`stream-up`、`packet-up`）。原生 TOML 通过 `network = "xhttp"` 和 `xhttp_mode` 选择上传模式，见[配置示例](docs/config.md#xhttp)。VLESS 另支持 REALITY 与 XTLS Vision。Hysteria2 可开 Salamander 与 BBR。更细的字段与已知限制见 [docs](docs/README.md)。
 
 ## 快速开始
 

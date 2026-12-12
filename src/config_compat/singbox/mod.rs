@@ -1197,6 +1197,10 @@ fn vless_transport_config(
                 options.mode,
             );
         }
+        ensure!(
+            options.mode.is_none(),
+            "{format} transport mode requires XHTTP or SplitHTTP"
+        );
         return VlessTransportConfig::from_network(
             kind,
             path,
