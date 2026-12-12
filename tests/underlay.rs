@@ -403,6 +403,10 @@ async fn parallel_streams(socks: SocketAddr) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an isolated network namespace with the CI traffic controls"]
 async fn network_matrix() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("aerion::mieru=debug")
+        .with_ansi(false)
+        .try_init();
     let profile = std::env::var("NETWORK_PROFILE")?;
     let bulk = match profile.as_str() {
         "local" => 8 * 1024 * 1024,

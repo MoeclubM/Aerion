@@ -161,16 +161,16 @@ fn heartbeat_jitter_stays_in_original_window() -> Result<()> {
 fn packet_sender_honors_peer_window_and_rejects_stale_or_future_acks() {
     let mut flow = PacketSendWindow::default();
     let mut unacked = BTreeMap::new();
-    flow.ack(0, 2, 0, &mut unacked);
+    flow.ack(0, 2, false, 0, &mut unacked);
     assert!(flow.can_send(1, 1));
     assert!(!flow.can_send(2, 2));
-    flow.ack(1, 0, 2, &mut unacked);
+    flow.ack(1, 0, false, 2, &mut unacked);
     assert!(!flow.can_send(2, 1));
-    flow.ack(0, 100, 2, &mut unacked);
+    flow.ack(0, 100, false, 2, &mut unacked);
     assert_eq!(flow.peer_window, 0);
-    flow.ack(3, 100, 2, &mut unacked);
+    flow.ack(3, 100, false, 2, &mut unacked);
     assert_eq!(flow.peer_ack, 1);
-    flow.ack(1, 8, 2, &mut unacked);
+    flow.ack(1, 8, false, 2, &mut unacked);
     assert!(flow.can_send(2, 1));
 }
 
@@ -199,28 +199,32 @@ fn packet_loss_recovery_retransmits_partial_ack_without_repeated_window_cuts() {
             )
         })
         .collect::<BTreeMap<_, _>>();
+    for _ in 0..32 {
+        flow.ack(0, 32, true, 5, &mut unacked);
+    }
+    assert!(!flow.fast_retransmit, "reverse data must not signal loss");
     for _ in 0..3 {
-        flow.ack(0, 32, 5, &mut unacked);
+        flow.ack(0, 32, false, 5, &mut unacked);
     }
     assert!(flow.fast_retransmit);
     flow.on_retransmit(5, false);
     let recovery_window = flow.congestion.window();
     unacked.get_mut(&0).unwrap().attempts += 1;
     for _ in 0..4 {
-        flow.ack(0, 32, 5, &mut unacked);
+        flow.ack(0, 32, false, 5, &mut unacked);
     }
     assert!(
         !flow.fast_retransmit,
         "do not repeatedly retransmit the same hole"
     );
-    flow.ack(2, 32, 5, &mut unacked);
+    flow.ack(2, 32, false, 5, &mut unacked);
     assert!(
         flow.fast_retransmit,
         "partial ACK exposes the next hole immediately"
     );
     flow.on_retransmit(5, false);
     assert_eq!(flow.congestion.window(), recovery_window);
-    flow.ack(5, 32, 5, &mut unacked);
+    flow.ack(5, 32, false, 5, &mut unacked);
     assert!(unacked.is_empty());
     assert!(flow.recovery_until.is_none());
 }
@@ -254,7 +258,7 @@ fn cumulative_packet_ack_removes_only_the_prefix_across_sequence_wraparound() {
             )
         })
         .collect::<BTreeMap<_, _>>();
-    flow.ack(1, 32, 2, &mut unacked);
+    flow.ack(1, 32, false, 2, &mut unacked);
     assert_eq!(unacked.keys().copied().collect::<Vec<_>>(), vec![1]);
     assert_eq!(flow.peer_ack, 1);
 }
@@ -285,7 +289,7 @@ fn packet_rto_retains_a_margin_above_a_stable_rtt() {
             sent: Instant::now() - Duration::from_millis(100),
         },
     );
-    flow.ack(1, ACK_WINDOW_SIZE, 1, &mut unacked);
+    flow.ack(1, ACK_WINDOW_SIZE, false, 1, &mut unacked);
     assert!(flow.rto >= flow.rtt() + Duration::from_millis(10));
 }
 
@@ -686,4 +690,25 @@ async fn lost_window_update_and_close_are_repeated_without_waiting_for_heartbeat
     tokio::time::timeout(Duration::from_secs(1), task).await??;
     assert!(receiver.try_recv_from(&mut buffer).is_err());
     Ok(())
+}
+
+#[test]
+fn delay_limit_ignores_small_samples_and_recovers_after_queues_drain() {
+    let mut flow = PacketSendWindow::default();
+    let now = Instant::now();
+    flow.srtt = Some(0.025);
+    flow.adjust_flight(now, 0.025, 1);
+    flow.srtt = Some(0.150);
+    flow.adjust_flight(now, 0.150, 1);
+    assert!(flow.can_send(31, 31));
+    flow.adjust_flight(now, 0.150, 32);
+    let reduced = flow.delay_limit;
+    assert!((6..16).contains(&reduced));
+    assert!(!flow.can_send(10, reduced));
+    flow.srtt = Some(0.025);
+    flow.adjust_flight(now + Duration::from_millis(1), 0.025, reduced);
+    assert_eq!(flow.delay_limit, reduced);
+    flow.adjust_flight(now + Duration::from_millis(200), 0.025, reduced);
+    assert!(flow.delay_limit > reduced);
+    assert!(!flow.can_send(32, 0), "receiver limit still applies");
 }

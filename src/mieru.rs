@@ -197,6 +197,7 @@ pub struct MieruSession {
     read_permit: Option<OwnedSemaphorePermit>,
     receive_flow: Option<(Arc<ReceiveFlow>, u8)>,
     close_sent: bool,
+    write_limit: usize,
     send_budget: Arc<Semaphore>,
     send_permit: Option<
         Pin<
@@ -218,8 +219,15 @@ enum AckTiming {
 enum SessionCommand {
     Data(Vec<u8>, OwnedSemaphorePermit),
     SendSegment(MieruSegment),
-    SendAck { protocol: u8, timing: AckTiming },
-    PeerAck { un_ack_seq: u32, window_size: u16 },
+    SendAck {
+        protocol: u8,
+        timing: AckTiming,
+    },
+    PeerAck {
+        un_ack_seq: u32,
+        window_size: u16,
+        piggyback: bool,
+    },
     Close,
 }
 
@@ -686,6 +694,7 @@ impl MieruSession {
             read_permit: None,
             receive_flow: None,
             close_sent: false,
+            write_limit: MAX_PDU,
             send_budget: Arc::new(Semaphore::new(8)),
             send_permit: None,
         }
@@ -791,7 +800,7 @@ impl AsyncWrite for MieruSession {
                 io::Error::new(io::ErrorKind::BrokenPipe, "Mieru send budget closed")
             })?
         };
-        let n = buf.len().min(MAX_PDU);
+        let n = buf.len().min(self.write_limit);
         self.outbound
             .send(SessionCommand::Data(buf[..n].to_vec(), permit))
             .map_err(|_| {
@@ -994,8 +1003,15 @@ async fn handle_mieru_socks_client(
             // After enqueueing CONNECT the target may already have seen it.
             match underlay.open_session(shared.config.mtu()).await {
                 Ok(mut session) => {
+                    let start = Instant::now();
                     session.write_all(&request).await?;
                     let response = read_socks_response_raw(&mut session).await?;
+                    // The receiver authenticates an entire stream PDU before
+                    // forwarding its first byte. Retain 8 KiB records when
+                    // opening the remote target took appreciable time.
+                    if !underlay.reliable && start.elapsed() >= Duration::from_millis(8) {
+                        session.write_limit = 8 * 1024;
+                    }
                     break Ok::<_, anyhow::Error>((session, response));
                 }
                 Err(_) if reused && attempt == 0 && !underlay.is_alive().await => attempt += 1,
@@ -1826,6 +1842,9 @@ struct PacketSendWindow {
     rto: Duration,
     srtt: Option<f64>,
     rtt_var: f64,
+    min_rtt: f64,
+    delay_limit: usize,
+    adjust_at: Option<Instant>,
 }
 
 impl Default for PacketSendWindow {
@@ -1840,13 +1859,16 @@ impl Default for PacketSendWindow {
             rto: Duration::from_millis(PACKET_RETRANSMIT_INTERVAL_MS),
             srtt: None,
             rtt_var: 0.0,
+            min_rtt: f64::INFINITY,
+            delay_limit: MAX_PENDING_SEGMENTS,
+            adjust_at: None,
         }
     }
 }
 
 impl PacketSendWindow {
     fn can_send(&self, next_seq: u32, in_flight: usize) -> bool {
-        in_flight < self.congestion.window()
+        in_flight < self.congestion.window().min(self.delay_limit)
             && next_seq.wrapping_sub(self.peer_ack) < self.peer_window as u32
     }
 
@@ -1854,6 +1876,7 @@ impl PacketSendWindow {
         &mut self,
         ack: u32,
         window: u16,
+        piggyback: bool,
         next_seq: u32,
         unacked: &mut BTreeMap<u32, OutstandingSegment>,
     ) -> usize {
@@ -1862,6 +1885,11 @@ impl PacketSendWindow {
             return 0;
         }
         self.peer_window = usize::from(window).min(MAX_PENDING_SEGMENTS);
+        // A burst of reverse DATA can legitimately repeat one cumulative
+        // ACK for an entire RTT. Only standalone ACKs signal a missing packet.
+        if advance == 0 && piggyback {
+            return 0;
+        }
         if advance == 0 && unacked.contains_key(&ack) {
             self.duplicate_acks = self.duplicate_acks.saturating_add(1);
             if self.duplicate_acks == 3 && unacked[&ack].attempts == 1 {
@@ -1872,7 +1900,8 @@ impl PacketSendWindow {
             self.fast_retransmit = false;
         }
         let now = Instant::now();
-        let window_limited = unacked.len() * 2 >= self.congestion.window();
+        let flight = unacked.len();
+        let window_limited = flight * 2 >= self.congestion.window();
         let mut acknowledged = 0;
         let mut sample = None;
         // Remove only the acknowledged prefix, including sequence wraparound.
@@ -1912,6 +1941,7 @@ impl PacketSendWindow {
                 self.srtt = Some(sample);
                 self.rtt_var = sample / 2.0;
             }
+            self.adjust_flight(now, sample, flight);
             // Timer granularity and delayed ACKs must not make a stable RTT
             // expire its oldest segment just before the next ACK is handled.
             self.rto = Duration::from_secs_f64(
@@ -1924,6 +1954,28 @@ impl PacketSendWindow {
         let rtt = self.rtt();
         self.congestion.ack(acknowledged, rtt, now, window_limited);
         acknowledged
+    }
+
+    // Bound queue growth separately from loss-based CUBIC. Estimate the
+    // in-flight packets needed at the current delivery rate, once per RTT.
+    // Application-limited samples cannot shrink the window. As the queue
+    // drains, probe for additional capacity without exceeding CUBIC or rwnd.
+    fn adjust_flight(&mut self, now: Instant, sample: f64, flight: usize) {
+        self.min_rtt = self.min_rtt.min(sample.max(0.001));
+        let limit = self.delay_limit.min(self.congestion.window());
+        if flight * 2 < limit || self.adjust_at.is_some_and(|at| now < at) {
+            return;
+        }
+        let srtt = self.rtt();
+        self.adjust_at = Some(now + srtt);
+        let target = self.min_rtt + (self.min_rtt * 0.25).max(0.008);
+        if srtt.as_secs_f64() > target {
+            let bdp = (flight as f64 * target / srtt.as_secs_f64()).ceil() as usize;
+            self.delay_limit = bdp.clamp(6, limit);
+        } else {
+            self.delay_limit =
+                (self.delay_limit + self.delay_limit.div_ceil(4)).min(MAX_PENDING_SEGMENTS);
+        }
     }
 
     fn rtt(&self) -> Duration {
@@ -2028,8 +2080,8 @@ async fn run_mieru_session_output(
                                 pending_ack = Some(ack);
                             }
                         }
-                        SessionCommand::PeerAck { un_ack_seq, window_size } => {
-                            flow.ack(un_ack_seq, window_size, next_seq, &mut unacked);
+                        SessionCommand::PeerAck { un_ack_seq, window_size, piggyback } => {
+                            flow.ack(un_ack_seq, window_size, piggyback, next_seq, &mut unacked);
                         }
                         SessionCommand::Close => { closing = true; }
 
@@ -2147,6 +2199,7 @@ async fn run_mieru_session_output(
             fast_retransmits,
             timeout_retransmits,
             congestion_window = flow.congestion.window(),
+            delay_limit = flow.delay_limit,
             rto_ms = flow.rto.as_secs_f64() * 1000.0,
             srtt_ms = flow.srtt.map(|rtt| rtt * 1000.0),
             "Mieru UDP transport stats"
@@ -2323,6 +2376,7 @@ async fn route_session_segment(
                 let _ = entry.outbound.send(SessionCommand::PeerAck {
                     un_ack_seq,
                     window_size: segment.metadata.window_size(),
+                    piggyback: true,
                 });
             }
             let mut recv = entry.recv.lock().await;
@@ -2401,6 +2455,7 @@ async fn ack_session_segments(
         let _ = entry.outbound.send(SessionCommand::PeerAck {
             un_ack_seq,
             window_size,
+            piggyback: false,
         });
     }
 }
