@@ -67,13 +67,19 @@ async fn malformed_udp_packets_do_not_stop_the_server() -> Result<()> {
 
 #[tokio::test]
 async fn shadowsocks_server_with_core_records_tcp_traffic() -> Result<()> {
+    let payload = b"hello ss core";
+    // Cross four classic AEAD record boundaries with a non-empty tail.
+    let large: Vec<u8> = (0..65539).map(|n| (n % 251) as u8).collect();
+    let lengths = [payload.len(), large.len()];
     let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
     let echo_addr = echo_listener.local_addr()?;
     let echo_task = tokio::spawn(async move {
-        let (mut stream, _) = echo_listener.accept().await?;
-        let mut buffer = [0u8; 64];
-        let read = stream.read(&mut buffer).await?;
-        stream.write_all(&buffer[..read]).await?;
+        for size in lengths {
+            let (mut stream, _) = echo_listener.accept().await?;
+            let mut buffer = vec![0u8; size];
+            stream.read_exact(&mut buffer).await?;
+            stream.write_all(&buffer).await?;
+        }
         Ok::<(), anyhow::Error>(())
     });
 
@@ -111,7 +117,6 @@ async fn shadowsocks_server_with_core_records_tcp_traffic() -> Result<()> {
         ),
     );
 
-    let payload = b"hello ss core";
     let result = timeout(Duration::from_secs(5), async {
         socks_echo(client_addr, echo_addr, payload).await?;
         let client_stats = client_core.snapshot().await;
@@ -120,6 +125,11 @@ async fn shadowsocks_server_with_core_records_tcp_traffic() -> Result<()> {
                 && client_stats[0].download_bytes == payload.len() as u64,
             "Shadowsocks client did not record payload bytes"
         );
+        socks_echo(client_addr, echo_addr, &large).await?;
+        let total = (payload.len() + large.len()) as u64;
+        let client_stats = client_core.snapshot().await;
+        assert_eq!(client_stats[0].upload_bytes, total);
+        assert_eq!(client_stats[0].download_bytes, total);
         tokio::time::sleep(Duration::from_millis(20)).await;
         let snapshots = core.snapshot().await;
         let snapshot = snapshots
@@ -127,11 +137,11 @@ async fn shadowsocks_server_with_core_records_tcp_traffic() -> Result<()> {
             .find(|snapshot| snapshot.user_id == "default")
             .context("missing Shadowsocks core default user snapshot")?;
         anyhow::ensure!(
-            snapshot.upload_bytes >= payload.len() as u64,
+            snapshot.upload_bytes >= total,
             "Shadowsocks core upload was not recorded"
         );
         anyhow::ensure!(
-            snapshot.download_bytes >= payload.len() as u64,
+            snapshot.download_bytes >= total,
             "Shadowsocks core download was not recorded"
         );
         Ok::<(), anyhow::Error>(())

@@ -96,7 +96,7 @@ where
     RR: AsyncRead + Unpin,
     RW: AsyncWrite + Unpin,
 {
-    relay_split_with_close_mode(
+    relay_split_with_close_mode::<32768, _, _, _, _>(
         left_reader,
         left_writer,
         right_reader,
@@ -122,7 +122,7 @@ where
 {
     let (left_reader, left_writer) = tokio::io::split(left);
     let (right_reader, right_writer) = tokio::io::split(right);
-    relay_split_with_close_mode(
+    relay_split_with_close_mode::<32768, _, _, _, _>(
         left_reader,
         left_writer,
         right_reader,
@@ -134,7 +134,7 @@ where
     .await
 }
 
-async fn relay_split_with_close_mode<LR, LW, RR, RW>(
+pub(crate) async fn relay_split_with_close_mode<const UP: usize, LR, LW, RR, RW>(
     mut left_reader: LR,
     mut left_writer: LW,
     mut right_reader: RR,
@@ -151,7 +151,7 @@ where
 {
     let uplink_session = session.clone();
     let uplink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        let mut buffer = vec![0u8; UP];
         loop {
             let read = left_reader
                 .read(&mut buffer)

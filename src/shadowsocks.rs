@@ -517,13 +517,17 @@ async fn handle_shadowsocks_socks(
             tracing::info!("Shadowsocks proxying {}", target_name(&target));
             let (lr, lw) = tokio::io::split(&mut local);
             let (rr, rw) = tokio::io::split(&mut remote);
-            crate::core::relay_split_counted(
+            // A full 32 KiB write to a classic AEAD writer would leave
+            // a two-byte third record. Two full records also fit SS2022.
+            const UPLOAD_CHUNK: usize = 2 * 0x3fff;
+            crate::relay::relay_split_with_close_mode::<UPLOAD_CHUNK, _, _, _, _>(
                 lr,
                 lw,
                 crate::relay::ReadyRecords::new(rr),
                 rw,
                 session,
                 "Shadowsocks client",
+                false,
             )
             .await
         }
