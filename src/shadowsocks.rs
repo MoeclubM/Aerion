@@ -515,8 +515,8 @@ async fn handle_shadowsocks_socks(
             };
             socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
             tracing::info!("Shadowsocks proxying {}", target_name(&target));
-            let (lr, lw) = local.into_split();
-            let (rr, rw) = tokio::io::split(remote);
+            let (lr, lw) = tokio::io::split(&mut local);
+            let (rr, rw) = tokio::io::split(&mut remote);
             crate::core::relay_split_counted(
                 lr,
                 lw,

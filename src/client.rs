@@ -62,7 +62,8 @@ pub async fn run_client_with_preconnect(
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind local SOCKS listener on {}", config.listen))?;
-    run_client_listener_with_preconnect(listener, config, core, preconnect).await
+    let serve = prepare_client_listener(listener, config, core, preconnect).await?;
+    serve.await
 }
 
 pub async fn run_client_listener(
@@ -70,17 +71,18 @@ pub async fn run_client_listener(
     config: ClientConfig,
     core: Option<ProxyCore>,
 ) -> Result<()> {
-    run_client_listener_with_preconnect(listener, config, core, false).await
+    let serve = prepare_client_listener(listener, config, core, false).await?;
+    serve.await
 }
 
-/// Like `run_client_listener`, with optional one-time upstream TLS setup.
-/// Leave this off for route tables that instantiate many unused listeners.
-pub async fn run_client_listener_with_preconnect(
+/// Complete setup before returning the accept loop. An embedding application
+/// can report a failed warm-up instead of publishing a dead SOCKS address.
+pub async fn prepare_client_listener(
     listener: TcpListener,
     config: ClientConfig,
     core: Option<ProxyCore>,
     preconnect: bool,
-) -> Result<()> {
+) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
     ensure!(
         config.heartbeat_interval_secs > 0,
         "AnyTLS heartbeat interval must be positive"
@@ -100,6 +102,14 @@ pub async fn run_client_listener_with_preconnect(
         shared.release(session).await;
     }
     tokio::spawn(sweep_idle_client_sessions(Arc::downgrade(&shared)));
+    Ok(serve_client_listener(listener, shared, core))
+}
+
+async fn serve_client_listener(
+    listener: TcpListener,
+    shared: Arc<SharedClientSession>,
+    core: Option<ProxyCore>,
+) -> Result<()> {
     tracing::info!("client listening on socks5://{}", listener.local_addr()?);
     loop {
         let (stream, peer) = match listener::accept_client(&listener).await {

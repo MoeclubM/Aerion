@@ -76,6 +76,14 @@ async fn reused_sessions_reclaim_streams_and_cancelled_open_cannot_be_reused() -
         assert_eq!(reused.next_stream_id.load(Ordering::SeqCst), 1);
         reused.close("preconnect test completed").await;
 
+        // A real TLS verification failure must be returned to the caller
+        // before it can publish the listener to an application.
+        let mut untrusted = config.clone();
+        untrusted.insecure = false;
+        let local = TcpListener::bind("127.0.0.1:0").await?;
+        let prepared = prepare_client_listener(local, untrusted, None, true).await;
+        assert!(prepared.is_err());
+
         let shared = Arc::new(Mutex::new(padding.clone()));
         let session = ClientSession::connect(
             &config,
