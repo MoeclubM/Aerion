@@ -662,13 +662,6 @@ impl MieruAnyWriter {
         }
     }
 
-    fn packet_peer(&self) -> Option<SocketAddr> {
-        match self {
-            Self::Packet(writer) => writer.peer,
-            Self::Stream(_) => None,
-        }
-    }
-
     async fn write_segment(&mut self, segment: MieruSegment) -> Result<()> {
         match self {
             Self::Stream(writer) => writer.write_segment(segment).await,
@@ -1502,6 +1495,9 @@ async fn run_mieru_packet_client_read_loop(
 ) {
     let result: Result<()> = async {
         let mut buffer = vec![0u8; u16::MAX as usize];
+        // Only this reader chooses the client peer. After the first valid
+        // response, receiving ACKs need not contend with the packet writer.
+        let mut selected_peer = None;
         loop {
             tokio::select! {
                 _ = abort.cancelled() => {
@@ -1516,17 +1512,11 @@ async fn run_mieru_packet_client_read_loop(
                         }
                     };
                     let peer = canonicalize_socket_addr(peer);
-                    {
-                        let mut writer = writer.lock().await;
-                        if let Some(locked) = writer.packet_peer() {
-                            if peer != locked {
-                                continue;
-                            }
-                        } else if candidates.contains(&peer) {
-                            writer.lock_packet_peer(peer);
-                        } else {
-                            continue;
-                        }
+                    if !match selected_peer {
+                        Some(selected) => peer == selected,
+                        None => candidates.contains(&peer),
+                    } {
+                        continue;
                     }
                     let segment = match decode_mieru_packet_segment(&mut recv, &buffer[..read]) {
                         Ok(segment) => segment,
@@ -1535,6 +1525,10 @@ async fn run_mieru_packet_client_read_loop(
                             continue;
                         }
                     };
+                    if selected_peer.is_none() {
+                        writer.lock().await.lock_packet_peer(peer);
+                        selected_peer = Some(peer);
+                    }
                     match segment.metadata.protocol() {
                         OPEN_SESSION_RESPONSE | DATA_SERVER_TO_CLIENT => {
                             route_session_segment(&sessions, segment, Some(ACK_CLIENT_TO_SERVER))
@@ -2041,8 +2035,10 @@ async fn run_mieru_session_output(
         let mut pending_ack: Option<MieruDataAckMetadata> = None;
         let mut ack_at = Instant::now();
         let mut closing = false;
-        let mut last_tx = Instant::now();
-        let mut heartbeat_at = last_tx + heartbeat_interval()?;
+        // Draw jitter once per heartbeat interval. Data packets only move
+        // the idle deadline, without a random syscall for every datagram.
+        let mut heartbeat_delay = heartbeat_interval()?;
+        let mut heartbeat_at = Instant::now() + heartbeat_delay;
         loop {
             let oldest_seq = unacked.range(flow.peer_ack..).next()
                 .or_else(|| unacked.first_key_value()).map(|(&seq, _)| seq);
@@ -2080,8 +2076,7 @@ async fn run_mieru_session_output(
                         }
                         SessionCommand::SendSegment(segment) => {
                             write_output_segment(&writer, segment, reliable, &mut unacked).await?;
-                            last_tx = Instant::now();
-                            heartbeat_at = last_tx + heartbeat_interval()?;
+                            heartbeat_at = Instant::now() + heartbeat_delay;
                         }
                         SessionCommand::SendAck {
                             protocol,
@@ -2098,10 +2093,9 @@ async fn run_mieru_session_output(
                                     metadata: MieruMetadata::DataAck(receive_flow.ack(ack)), payload: Vec::new(),
                                 }).await?;
                                 ack_packets += 1;
-                                last_tx = Instant::now();
                                 // Repeat a newly opened window once at the RTO
                                 // if no other frame advertises credit first.
-                                heartbeat_at = last_tx + if timing == AckTiming::WindowReopened { flow.rto } else { heartbeat_interval()? };
+                                heartbeat_at = Instant::now() + if timing == AckTiming::WindowReopened { flow.rto } else { heartbeat_delay };
                             } else {
                                 if pending_ack.is_none() { ack_at = Instant::now() + Duration::from_millis(1); }
                                 pending_ack = Some(ack);
@@ -2121,8 +2115,7 @@ async fn run_mieru_session_output(
                         metadata: MieruMetadata::DataAck(receive_flow.ack(ack)), payload: Vec::new(),
                     }).await?;
                     ack_packets += 1;
-                    last_tx = Instant::now();
-                    heartbeat_at = last_tx + heartbeat_interval()?;
+                    heartbeat_at = Instant::now() + heartbeat_delay;
                 }
                 _ = tokio::time::sleep_until(retransmit_at), if reliable && !unacked.is_empty() => {
                     // Cumulative ACKs mean retransmitting the first hole is
@@ -2138,54 +2131,62 @@ async fn run_mieru_session_output(
                             outstanding.attempts += 1;
                             outstanding.sent = Instant::now();
                             flow.on_retransmit(next_seq, timeout);
-                            last_tx = Instant::now();
-                            heartbeat_at = last_tx + heartbeat_interval()?;
+                            heartbeat_at = outstanding.sent + heartbeat_delay;
                         }
                     }
                 }
                 _ = std::future::ready(()), if !pending.is_empty() && (!reliable || flow.can_send(next_seq, unacked.len())) => {
-                    let (payload, _, offset) = pending.front_mut().unwrap();
-                    let max_chunk = if reliable {
-                        mtu.checked_sub(PACKET_OVERHEAD).filter(|size| *size > 0)
-                            .context("Mieru UDP packet MTU is too small")?.min(MAX_PDU)
-                    } else { MAX_PDU };
-                    let open = is_client && !opened;
-                    let n = if open && payload.len() > MAX_SESSION_OPEN_PAYLOAD.min(max_chunk) {
-                        0
-                    } else { (payload.len() - *offset).min(max_chunk) };
-                    let metadata = if open {
-                        MieruMetadata::Session(MieruSessionMetadata {
-                            protocol: OPEN_SESSION_REQUEST, session_id, seq: next_seq,
-                            status_code: STATUS_OK, payload_len: 0, suffix_len: 0,
-                        })
-                    } else {
-                        MieruMetadata::DataAck(MieruDataAckMetadata {
-                            protocol: if is_client { DATA_CLIENT_TO_SERVER } else { DATA_SERVER_TO_CLIENT },
-                            session_id, seq: next_seq, un_ack_seq: receive_flow.un_ack_seq.load(Ordering::Relaxed),
-                            window_size: receive_flow.refresh().1 as u16, fragment: 0, prefix_len: 0, payload_len: 0, suffix_len: 0,
-                        })
-                    };
-                    let complete = *offset + n == payload.len();
-                    // A whole TCP PDU or a single-packet data write can be
-                    // moved directly from the bounded queue to the writer.
-                    let bytes = if complete && *offset == 0 {
-                        std::mem::take(payload)
-                    } else { payload[*offset..*offset + n].to_vec() };
-                    let segment = MieruSegment { metadata, payload:bytes };
-                    if reliable {
-                        let rtt = flow.rtt();
-                        flow.congestion.sent(Instant::now(), unacked.len(), rtt);
+                    // Amortize timer and select setup across one short burst.
+                    // Always recheck the send window and let queued control
+                    // messages (including peer close) run before the next burst.
+                    loop {
+                        let (payload, _, offset) = pending.front_mut().unwrap();
+                        let max_chunk = if reliable {
+                            mtu.checked_sub(PACKET_OVERHEAD).filter(|size| *size > 0)
+                                .context("Mieru UDP packet MTU is too small")?.min(MAX_PDU)
+                        } else { MAX_PDU };
+                        let open = is_client && !opened;
+                        let n = if open && payload.len() > MAX_SESSION_OPEN_PAYLOAD.min(max_chunk) {
+                            0
+                        } else { (payload.len() - *offset).min(max_chunk) };
+                        let metadata = if open {
+                            MieruMetadata::Session(MieruSessionMetadata {
+                                protocol: OPEN_SESSION_REQUEST, session_id, seq: next_seq,
+                                status_code: STATUS_OK, payload_len: 0, suffix_len: 0,
+                            })
+                        } else {
+                            MieruMetadata::DataAck(MieruDataAckMetadata {
+                                protocol: if is_client { DATA_CLIENT_TO_SERVER } else { DATA_SERVER_TO_CLIENT },
+                                session_id, seq: next_seq, un_ack_seq: receive_flow.un_ack_seq.load(Ordering::Relaxed),
+                                window_size: receive_flow.refresh().1 as u16, fragment: 0, prefix_len: 0, payload_len: 0, suffix_len: 0,
+                            })
+                        };
+                        let complete = *offset + n == payload.len();
+                        // A whole TCP PDU or a single-packet data write can be
+                        // moved directly from the bounded queue to the writer.
+                        let bytes = if complete && *offset == 0 {
+                            std::mem::take(payload)
+                        } else { payload[*offset..*offset + n].to_vec() };
+                        let segment = MieruSegment { metadata, payload:bytes };
+                        if reliable {
+                            let rtt = flow.rtt();
+                            flow.congestion.sent(Instant::now(), unacked.len(), rtt);
+                        }
+                        write_output_segment(&writer, segment, reliable, &mut unacked).await?;
+                        data_packets += 1;
+                        // DATA carries the current cumulative ACK and receive window.
+                        if !open { pending_ack = None; }
+                        next_seq = next_seq.wrapping_add(1);
+                        opened = true;
+                        *offset += n;
+                        if complete { pending.pop_front(); }
+                        if !reliable || data_packets % 8 == 0 || pending.is_empty()
+                            || !outbound.is_empty() || !flow.can_send(next_seq, unacked.len())
+                        {
+                            break;
+                        }
                     }
-                    write_output_segment(&writer, segment, reliable, &mut unacked).await?;
-                    data_packets += 1;
-                    // DATA carries the current cumulative ACK and receive window.
-                    if !open { pending_ack = None; }
-                    next_seq = next_seq.wrapping_add(1);
-                    opened = true;
-                    *offset += n;
-                    if complete { pending.pop_front(); }
-                    last_tx = Instant::now();
-                    heartbeat_at = last_tx + heartbeat_interval()?;
+                    heartbeat_at = Instant::now() + heartbeat_delay;
                     // Let receive and relay tasks consume each bounded burst.
                     if reliable && data_packets % 8 == 0 { tokio::task::yield_now().await; }
                 }
@@ -2212,8 +2213,8 @@ async fn run_mieru_session_output(
                             payload: Vec::new(),
                         })
                         .await?;
-                    last_tx = Instant::now();
-                    heartbeat_at = last_tx + heartbeat_interval()?;
+                    heartbeat_delay = heartbeat_interval()?;
+                    heartbeat_at = Instant::now() + heartbeat_delay;
                 }
             }
         }

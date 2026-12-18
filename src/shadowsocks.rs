@@ -515,8 +515,17 @@ async fn handle_shadowsocks_socks(
             };
             socks::write_reply(&mut local, socks::REPLY_SUCCEEDED).await?;
             tracing::info!("Shadowsocks proxying {}", target_name(&target));
-            relay_bidirectional_counted(&mut local, &mut remote, session, "Shadowsocks client")
-                .await
+            let (lr, lw) = local.into_split();
+            let (rr, rw) = tokio::io::split(remote);
+            crate::core::relay_split_counted(
+                lr,
+                lw,
+                crate::relay::ReadyRecords::new(rr),
+                rw,
+                session,
+                "Shadowsocks client",
+            )
+            .await
         }
         socks::SocksRequest::UdpAssociate => {
             if !runtime.udp {

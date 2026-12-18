@@ -64,6 +64,18 @@ async fn reused_sessions_reclaim_streams_and_cancelled_open_cannot_be_reused() -
     };
     let result = timeout(Duration::from_secs(10), async {
         let padding = PaddingScheme::from_lines(config.padding_scheme.clone())?;
+        // Warming the pool must not open a target or allocate a stream ID.
+        let tls = tls::client_config(true);
+        let pool = SharedClientSession::new(config.clone(), tls, padding.clone());
+        let warm = pool.acquire().await?;
+        let registry = warm.streams.clone();
+        pool.release(warm).await;
+        let reused = pool.acquire().await?;
+        assert!(Arc::ptr_eq(&registry, &reused.streams));
+        assert!(registry.lock().unwrap().is_empty());
+        assert_eq!(reused.next_stream_id.load(Ordering::SeqCst), 1);
+        reused.close("preconnect test completed").await;
+
         let shared = Arc::new(Mutex::new(padding.clone()));
         let session = ClientSession::connect(
             &config,

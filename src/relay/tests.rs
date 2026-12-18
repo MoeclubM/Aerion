@@ -4,6 +4,25 @@ use tokio::io::{BufWriter, duplex};
 use tokio::time::{Duration, timeout};
 
 #[tokio::test]
+async fn ready_records_drain_without_waiting_and_preserve_eof() -> Result<()> {
+    let (mut sender, receiver) = duplex(64);
+    let mut reader = ReadyRecords::new(receiver);
+    sender.write_all(b"abc").await?;
+    let mut bytes = [0; 4096];
+    let n = timeout(Duration::from_secs(1), reader.read(&mut bytes)).await??;
+    assert_eq!(&bytes[..n], b"abc");
+    sender.shutdown().await?;
+    assert_eq!(reader.read(&mut bytes).await?, 0);
+
+    // Coalesce two immediately readable pieces, then report the EOF.
+    let mut reader = ReadyRecords::new((&b"abc"[..]).chain(&b"def"[..]));
+    assert_eq!(reader.read(&mut bytes).await?, 6);
+    assert_eq!(&bytes[..6], b"abcdef");
+    assert_eq!(reader.read(&mut bytes).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn revocation_closes_idle_relays() -> Result<()> {
     let core = ProxyCore::new(vec![CoreUser::password("user", "secret")])?;
     let session = core.authenticate("secret").await?;

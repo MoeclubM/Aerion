@@ -62,6 +62,16 @@ Config compatibility lives in `src/config_compat/`. Protocol code stays independ
 - `network: icmp` route rules fail; route decisions cover TCP/UDP proxy flows only.
 - Local config runner exposes plain no-auth SOCKS (and TUN) inbounds. Extra inbound protocols, SOCKS auth, sniffing, LAN filters, and HTTP-only Clash `port` listeners fail.
 
+### AnyTLS startup
+
+An AnyTLS native client can set `preconnect = true` or use
+`aerion client --preconnect`. This initiates one upstream TLS session on
+startup, even when there is no local traffic. Startup reports TLS connection
+errors. The default is off. An unused session expires after 30 seconds and
+is not automatically replenished. The target is opened only on a SOCKS
+request. Each v2 CONNECT still waits for a successful SYNACK. An immediate
+request can still wait for the remaining handshake time.
+
 ### Mihomo
 
 Parsed proxies: Shadowsocks, HTTP, SOCKS, VLESS, VMess, Trojan, Hysteria2, AnyTLS, Mieru, Naive, TUIC, direct, reject, plus static `select` groups.

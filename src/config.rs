@@ -43,6 +43,9 @@ pub struct AerionFileConfig {
 
 #[derive(Debug, Deserialize)]
 pub struct ClientFileConfig {
+    /// Open one idle AnyTLS session at startup, without opening a target.
+    #[serde(default)]
+    pub preconnect: bool,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default = "default_protocol")]

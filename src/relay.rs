@@ -1,6 +1,63 @@
 use crate::core::CoreSession;
 use anyhow::{Context, Result};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::io;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+/// Combine already decrypted records in the existing relay buffer. Never
+/// wait on a second record or discard a good record when the next one fails.
+pub(crate) struct ReadyRecords<R> {
+    reader: R,
+    terminal: Option<io::Result<()>>,
+}
+
+impl<R> ReadyRecords<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader,
+            terminal: None,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ReadyRecords<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(result) = self.terminal.take() {
+            return Poll::Ready(result);
+        }
+        let start = buf.filled().len();
+        // A 32 KiB relay buffer holds two full AEAD records and a short
+        // tail. Bound the work even when the peer sends tiny records.
+        for _ in 0..4 {
+            let first = buf.filled().len() == start;
+            let mut part = ReadBuf::new(buf.initialize_unfilled());
+            match Pin::new(&mut self.reader).poll_read(cx, &mut part) {
+                Poll::Ready(Ok(())) if !part.filled().is_empty() => {
+                    let n = part.filled().len();
+                    buf.advance(n);
+                    if buf.remaining() < 1024 {
+                        break;
+                    }
+                }
+                result if first => return result,
+                Poll::Pending => break,
+                Poll::Ready(result) => {
+                    self.terminal = Some(result);
+                    break;
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
 
 pub async fn relay_bidirectional_counted<A, B>(
     left: &mut A,

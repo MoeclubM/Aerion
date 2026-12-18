@@ -113,6 +113,9 @@ enum Command {
         sni: Option<String>,
         #[arg(long)]
         insecure: bool,
+        /// Establish one idle AnyTLS session at startup.
+        #[arg(long)]
+        preconnect: bool,
         #[arg(long = "padding-line")]
         padding_scheme: Vec<String>,
         #[arg(long, default_value_t = default_heartbeat_interval_secs())]
@@ -338,12 +341,13 @@ async fn main() -> Result<()> {
             password,
             sni,
             insecure,
+            preconnect,
             padding_scheme,
             heartbeat_interval_secs,
         } => {
             let (server_host, server_port) = parse_host_port(&server)?;
             let sni = sni.unwrap_or_else(|| server_host.clone());
-            run_client(ClientConfig {
+            let config = ClientConfig {
                 listen,
                 server_host,
                 server_port,
@@ -361,8 +365,8 @@ async fn main() -> Result<()> {
                     padding_scheme
                 },
                 heartbeat_interval_secs,
-            })
-            .await
+            };
+            aerion::client::run_client_with_preconnect(config, None, preconnect).await
         }
         Command::Server {
             listen,
@@ -925,6 +929,10 @@ async fn run_aerion_config(
 }
 
 async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAddr>) -> Result<()> {
+    ensure!(
+        !client.preconnect || client.protocol.eq_ignore_ascii_case("anytls"),
+        "preconnect requires an AnyTLS profile"
+    );
     if client.xhttp_mode.is_some() {
         ensure!(
             is_vless(&client.protocol) || is_vmess(&client.protocol) || is_trojan(&client.protocol),
@@ -1183,7 +1191,7 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
         .await;
     }
     ensure_supported_protocol(&client.protocol)?;
-    run_client(ClientConfig {
+    let config = ClientConfig {
         listen: client.listen,
         server_host,
         server_port,
@@ -1197,8 +1205,8 @@ async fn run_native_client(mut client: ClientFileConfig, listen: Option<SocketAd
         pinned_cert_sha256: client.pinned_cert_sha256,
         padding_scheme: client.padding_scheme,
         heartbeat_interval_secs: client.heartbeat_interval_secs,
-    })
-    .await
+    };
+    aerion::client::run_client_with_preconnect(config, None, client.preconnect).await
 }
 
 async fn run_native_server(mut server: ServerFileConfig, listen: Option<SocketAddr>) -> Result<()> {

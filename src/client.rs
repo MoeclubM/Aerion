@@ -49,16 +49,35 @@ pub async fn run_client(config: ClientConfig) -> Result<()> {
 }
 
 pub async fn run_client_with_core(config: ClientConfig, core: Option<ProxyCore>) -> Result<()> {
+    run_client_with_preconnect(config, core, false).await
+}
+
+/// Optionally start one TLS session before accepting SOCKS requests. No target
+/// is opened and no SOCKS success is reported until its own SYNACK arrives.
+pub async fn run_client_with_preconnect(
+    config: ClientConfig,
+    core: Option<ProxyCore>,
+    preconnect: bool,
+) -> Result<()> {
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind local SOCKS listener on {}", config.listen))?;
-    run_client_listener(listener, config, core).await
+    run_listener(listener, config, core, preconnect).await
 }
 
 pub async fn run_client_listener(
     listener: TcpListener,
     config: ClientConfig,
     core: Option<ProxyCore>,
+) -> Result<()> {
+    run_listener(listener, config, core, false).await
+}
+
+async fn run_listener(
+    listener: TcpListener,
+    config: ClientConfig,
+    core: Option<ProxyCore>,
+    preconnect: bool,
 ) -> Result<()> {
     ensure!(
         config.heartbeat_interval_secs > 0,
@@ -74,6 +93,10 @@ pub async fn run_client_listener(
         &config.pinned_cert_sha256,
     )?;
     let shared = Arc::new(SharedClientSession::new(config, tls_config, padding));
+    if preconnect {
+        let session = shared.acquire().await.context("AnyTLS preconnect")?;
+        shared.release(session).await;
+    }
     tokio::spawn(sweep_idle_client_sessions(Arc::downgrade(&shared)));
     tracing::info!("client listening on socks5://{}", listener.local_addr()?);
     loop {
@@ -608,7 +631,9 @@ async fn relay_tcp_counted(
     let (mut local_reader, mut local_writer) = local.into_split();
     let uplink_session = session.clone();
     let uplink = async {
-        let mut buffer = vec![0u8; 32 * 1024];
+        // Leave space for the PSH header. Otherwise a full read produces
+        // two TLS records followed by a third record with only seven bytes.
+        let mut buffer = vec![0u8; 32 * 1024 - crate::protocol::FRAME_HEADER_LEN];
         loop {
             let read = local_reader
                 .read(&mut buffer)
