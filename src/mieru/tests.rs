@@ -294,6 +294,80 @@ fn packet_rto_retains_a_margin_above_a_stable_rtt() {
 }
 
 #[tokio::test]
+async fn packet_peer_is_chosen_after_decode_and_acks_do_not_wait_for_writes() -> Result<()> {
+    let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let addr = client.local_addr()?;
+    let first = UdpSocket::bind("127.0.0.1:0").await?;
+    let second = UdpSocket::bind("127.0.0.1:0").await?;
+    let candidates = vec![first.local_addr()?, second.local_addr()?];
+    let cipher = || MieruCipher::new([9; KEY_LEN], false, "peer".into(), None);
+    let writer = Arc::new(Mutex::new(MieruAnyWriter::Packet(MieruPacketWriter::new(
+        client.clone(),
+        None,
+        candidates.clone(),
+        cipher(),
+        1400,
+        None,
+    ))));
+    let (outbound, mut commands) = mpsc::unbounded_channel();
+    let entry = MieruSessionEntry {
+        inbound: mpsc::unbounded_channel().0,
+        outbound,
+        ordered: true,
+        recv: Arc::new(Mutex::new(MieruReceiveState::default())),
+        flow: ReceiveFlow::new(1400),
+        writer: writer.clone(),
+    };
+    let abort = Arc::new(TaskAbort::new());
+    // Queue a malformed datagram from the first candidate before starting
+    // the reader. A valid ACK from the other candidate must still win.
+    first.send_to(b"invalid", addr).await?;
+    let task = tokio::spawn(run_mieru_packet_client_read_loop(
+        client,
+        candidates,
+        cipher(),
+        writer.clone(),
+        Arc::new(Mutex::new(HashMap::from([(7, entry)]))),
+        Arc::new(Mutex::new(None)),
+        abort.clone(),
+    ));
+    let ack = |un_ack_seq| MieruSegment {
+        metadata: MieruMetadata::DataAck(MieruDataAckMetadata {
+            protocol: ACK_SERVER_TO_CLIENT,
+            session_id: 7,
+            seq: 0,
+            un_ack_seq,
+            window_size: 32,
+            fragment: 0,
+            prefix_len: 0,
+            payload_len: 0,
+            suffix_len: 0,
+        }),
+        payload: vec![],
+    };
+    let mut tx = cipher();
+    let mut held = None;
+    for seq in 1..=2 {
+        if seq == 2 {
+            held = Some(writer.lock().await);
+            let other = encode_mieru_packet_segment(&mut tx, ack(99), 1400, None)?;
+            first.send_to(&other, addr).await?;
+        }
+        let packet = encode_mieru_packet_segment(&mut tx, ack(seq), 1400, None)?;
+        second.send_to(&packet, addr).await?;
+        let received = tokio::time::timeout(Duration::from_secs(2), commands.recv()).await?;
+        assert!(matches!(
+            received,
+            Some(SessionCommand::PeerAck { un_ack_seq, .. }) if un_ack_seq == seq
+        ));
+    }
+    drop(held);
+    abort.trigger();
+    tokio::time::timeout(Duration::from_secs(2), task).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn packet_output_flushes_the_latest_delayed_ack_before_closing() -> Result<()> {
     let receiver = UdpSocket::bind("127.0.0.1:0").await?;
     let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);

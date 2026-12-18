@@ -126,7 +126,9 @@ struct MieruStreamWriter<W = OwnedWriteHalf> {
 
 struct MieruPacketWriter {
     socket: Arc<UdpSocket>,
-    peer: Option<SocketAddr>,
+    // Store the socket-ready address, including v4-mapped v6 when needed.
+    // The receiver keeps the canonical address for candidate comparisons.
+    wire_peer: Option<SocketAddr>,
     candidates: Vec<SocketAddr>,
     cipher: MieruCipher,
     mtu: usize,
@@ -570,7 +572,7 @@ impl<W: AsyncWrite + Unpin> MieruStreamWriter<W> {
 impl MieruPacketWriter {
     fn new(
         socket: Arc<UdpSocket>,
-        peer: Option<SocketAddr>,
+        wire_peer: Option<SocketAddr>,
         candidates: Vec<SocketAddr>,
         cipher: MieruCipher,
         mtu: usize,
@@ -578,7 +580,7 @@ impl MieruPacketWriter {
     ) -> Self {
         Self {
             socket,
-            peer,
+            wire_peer,
             candidates,
             cipher,
             mtu,
@@ -586,10 +588,6 @@ impl MieruPacketWriter {
             family_fallback: false,
             packet: Vec::new(),
         }
-    }
-
-    fn lock_peer(&mut self, peer: SocketAddr) {
-        self.peer = Some(peer);
     }
 
     async fn write_segment(&mut self, segment: &MieruSegment) -> Result<()> {
@@ -601,8 +599,9 @@ impl MieruPacketWriter {
             &mut self.packet,
         )?;
         let packet = &self.packet;
-        if let Some(peer) = self.peer {
-            socket_protect::send_to_dual_stack(&self.socket, packet, peer)
+        if let Some(peer) = self.wire_peer {
+            self.socket
+                .send_to(packet, peer)
                 .await
                 .with_context(|| format!("send Mieru UDP packet to {peer}"))?;
             return Ok(());
@@ -656,9 +655,9 @@ impl MieruAnyWriter {
         }
     }
 
-    fn lock_packet_peer(&mut self, peer: SocketAddr) {
+    fn lock_packet_peer(&mut self, wire_peer: SocketAddr) {
         if let Self::Packet(writer) = self {
-            writer.lock_peer(peer);
+            writer.wire_peer = Some(wire_peer);
         }
     }
 
@@ -1512,10 +1511,11 @@ async fn run_mieru_packet_client_read_loop(
                         }
                     };
                     let peer = canonicalize_socket_addr(peer);
-                    if !match selected_peer {
+                    let allowed = match selected_peer {
                         Some(selected) => peer == selected,
                         None => candidates.contains(&peer),
-                    } {
+                    };
+                    if !allowed {
                         continue;
                     }
                     let segment = match decode_mieru_packet_segment(&mut recv, &buffer[..read]) {
@@ -1526,7 +1526,8 @@ async fn run_mieru_packet_client_read_loop(
                         }
                     };
                     if selected_peer.is_none() {
-                        writer.lock().await.lock_packet_peer(peer);
+                        let wire_peer = socket_protect::dual_stack_dest(socket.local_addr()?, peer);
+                        writer.lock().await.lock_packet_peer(wire_peer);
                         selected_peer = Some(peer);
                     }
                     match segment.metadata.protocol() {
@@ -1585,7 +1586,8 @@ async fn run_mieru_packet_server(
     );
     configure_mieru_packet_socket(&socket)?;
     let socket = Arc::new(socket);
-    tracing::info!("Mieru UDP server listening on {}", socket.local_addr()?);
+    let local_addr = socket.local_addr()?;
+    tracing::info!("Mieru UDP server listening on {local_addr}");
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let replay = MieruReplayCache::new();
     let abort = Arc::new(TaskAbort::new());
@@ -1666,17 +1668,18 @@ async fn run_mieru_packet_server(
                 .filter(|cached| cached.user.hashed_password == user.hashed_password)
                 .map(|cached| cached.writer.clone())
         });
+        let wire_peer = socket_protect::dual_stack_dest(local_addr, peer);
         let writer = if let Some(existing) = existing {
             {
                 let mut writer = existing.lock().await;
-                writer.lock_packet_peer(peer);
+                writer.lock_packet_peer(wire_peer);
                 writer.set_cipher(cipher.clone());
             }
             existing
         } else {
             Arc::new(Mutex::new(MieruAnyWriter::Packet(MieruPacketWriter::new(
                 socket.clone(),
-                Some(peer),
+                Some(wire_peer),
                 Vec::new(),
                 cipher.clone(),
                 mtu,
@@ -2136,9 +2139,11 @@ async fn run_mieru_session_output(
                     }
                 }
                 _ = std::future::ready(()), if !pending.is_empty() && (!reliable || flow.can_send(next_seq, unacked.len())) => {
-                    // Amortize timer and select setup across one short burst.
-                    // Always recheck the send window and let queued control
-                    // messages (including peer close) run before the next burst.
+                    // Amortize scheduling only on measured short paths. While
+                    // opening, recovering or on a WAN, poll timers and ACKs
+                    // between individual datagrams as before.
+                    let batch = reliable && flow.rtt() < Duration::from_millis(8)
+                        && flow.recovery_until.is_none() && !flow.fast_retransmit;
                     loop {
                         let (payload, _, offset) = pending.front_mut().unwrap();
                         let max_chunk = if reliable {
@@ -2180,7 +2185,7 @@ async fn run_mieru_session_output(
                         opened = true;
                         *offset += n;
                         if complete { pending.pop_front(); }
-                        if !reliable || data_packets % 8 == 0 || pending.is_empty()
+                        if !batch || data_packets % 8 == 0 || pending.is_empty()
                             || !outbound.is_empty() || !flow.can_send(next_seq, unacked.len())
                         {
                             break;

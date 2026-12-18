@@ -62,7 +62,7 @@ pub async fn run_client_with_preconnect(
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind local SOCKS listener on {}", config.listen))?;
-    run_listener(listener, config, core, preconnect).await
+    run_client_listener_with_preconnect(listener, config, core, preconnect).await
 }
 
 pub async fn run_client_listener(
@@ -70,10 +70,12 @@ pub async fn run_client_listener(
     config: ClientConfig,
     core: Option<ProxyCore>,
 ) -> Result<()> {
-    run_listener(listener, config, core, false).await
+    run_client_listener_with_preconnect(listener, config, core, false).await
 }
 
-async fn run_listener(
+/// Like `run_client_listener`, with optional one-time upstream TLS setup.
+/// Leave this off for route tables that instantiate many unused listeners.
+pub async fn run_client_listener_with_preconnect(
     listener: TcpListener,
     config: ClientConfig,
     core: Option<ProxyCore>,

@@ -34,8 +34,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for ReadyRecords<R> {
             return Poll::Ready(result);
         }
         let start = buf.filled().len();
-        // A 32 KiB relay buffer holds two full AEAD records and a short
-        // tail. Bound the work even when the peer sends tiny records.
+        // Bound work for tiny records. With two full AEAD records in the
+        // 32 KiB buffer, avoid splitting the next record just to fill its tail.
         for _ in 0..4 {
             let first = buf.filled().len() == start;
             let mut part = ReadBuf::new(buf.initialize_unfilled());
