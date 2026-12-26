@@ -93,6 +93,38 @@ fn authenticates_custom_profile_reality_client_hello() -> Result<()> {
 }
 
 #[test]
+fn reality_listener_rejects_replays_without_caching_invalid_hellos() -> Result<()> {
+    let private = StaticSecret::from([7; 32]);
+    let client = RealityClientConfig {
+        public_key: PublicKey::from(&private).to_bytes(),
+        short_id: [1; 8],
+    };
+    let server = RealityServerConfig::from_strings(
+        "example.com",
+        443,
+        Vec::new(),
+        &URL_SAFE_NO_PAD.encode(private.to_bytes()),
+        &["0101010101010101".to_string()],
+        Vec::new(),
+    )?;
+    let build = || build_reality_client_hello(&client, "example.com", UtlsFingerprint::Chrome);
+    let mut hello = build()?.raw;
+    let guard = Arc::new(RealityReplayGuard::new());
+    let other_connection = guard.clone();
+    let mut invalid = server.clone();
+    invalid.short_ids = vec![[2; 8]];
+    assert!(guard.authenticate(&hello, &invalid).is_err());
+    guard.authenticate(&hello, &server)?;
+
+    // Changing the outer TLS record version must not bypass duplicate detection.
+    hello.prefix[2] ^= 1;
+    let error = other_connection.authenticate(&hello, &server).unwrap_err();
+    assert!(error.to_string().contains("replayed"));
+    other_connection.authenticate(&build()?.raw, &server)?;
+    Ok(())
+}
+
+#[test]
 fn rejects_empty_short_ids() {
     let error = parse_short_ids(&[]).unwrap_err();
     assert!(error.to_string().contains("shortIds must not be empty"));

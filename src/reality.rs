@@ -1,5 +1,6 @@
 use crate::client_hello::{BuiltClientHello, ClientHelloParams, build_client_hello};
 use crate::protocol::constant_time_eq;
+use crate::replay_cache::{ReplayCache, ReplayError};
 use crate::utls::UtlsFingerprint;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -319,6 +320,34 @@ pub async fn peek_client_hello(stream: &TcpStream) -> Result<RawClientHello> {
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
             }
+        }
+    }
+}
+
+/// One cache per listener, shared by all connection handlers. With clock
+/// checks disabled this protects recent handshakes only, not arbitrary ages.
+pub(crate) struct RealityReplayGuard(ReplayCache<[u8; 32]>);
+
+impl RealityReplayGuard {
+    pub(crate) fn new() -> Self {
+        Self(ReplayCache::new(Duration::from_secs(120), 262_144))
+    }
+
+    pub(crate) fn authenticate(
+        &self,
+        hello: &RawClientHello,
+        config: &RealityServerConfig,
+    ) -> Result<AuthenticatedClientHello> {
+        use sha2::Digest;
+
+        // Only authenticated requests may occupy a slot. Hash the handshake
+        // independently of TLS record framing and retain no secret key material.
+        let authenticated = authenticate_client_hello(hello, config)?;
+        let id = Sha256::digest(&hello.handshake).into();
+        match self.0.check_and_store(id) {
+            Ok(()) => Ok(authenticated),
+            Err(ReplayError::Replayed) => bail!("replayed REALITY ClientHello"),
+            Err(ReplayError::Full) => bail!("REALITY replay cache full"),
         }
     }
 }

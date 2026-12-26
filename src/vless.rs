@@ -84,6 +84,7 @@ type BoxedVlessStream = vless_transport::BoxedTransportStream;
 struct RealityServerState {
     config: reality::RealityServerConfig,
     cert_state: Arc<reality::RealityCertificateState>,
+    replay: Arc<reality::RealityReplayGuard>,
 }
 
 pub async fn run_vless_client(config: VlessClientConfig) -> Result<()> {
@@ -205,6 +206,7 @@ async fn serve_listener(
                 .resolve_alpn_protocols(reality_config.alpn_protocols)?;
             Ok::<_, anyhow::Error>(RealityServerState {
                 config: reality_config,
+                replay: Arc::new(reality::RealityReplayGuard::new()),
                 cert_state: Arc::new(reality::RealityCertificateState::build()?),
             })
         })
@@ -532,7 +534,7 @@ async fn accept_reality_tls(
     let client_hello = reality::peek_client_hello(&stream)
         .await
         .context("peek VLESS REALITY ClientHello")?;
-    let authenticated = match reality::authenticate_client_hello(&client_hello, &reality.config) {
+    let authenticated = match reality.replay.authenticate(&client_hello, &reality.config) {
         Ok(authenticated) => authenticated,
         Err(error) => {
             tracing::warn!("VLESS REALITY ClientHello rejected: {error:?}");
